@@ -40,7 +40,11 @@ function unit(dx: number, dy: number): { x: number; y: number } {
   return l > 1e-6 ? { x: dx / l, y: dy / l } : { x: 0, y: 0 };
 }
 
+export type Jolt = { kind: 'hit' | 'recoil' | 'lunge'; id: number; /** direction of the push, world coordinates */ dx: number; dy: number; /** 0..1 */ strength: number };
+
 export class ImpactTracker {
+  /** The 3D view rocks its models and its camera on the same occasions; so what a viewer may notice is decided once, where these are called. */
+  onJolt: ((j: Jolt) => void) | null = null;
   private kicks = new Map<number, Kick>();
   private frame = 0;
 
@@ -52,22 +56,27 @@ export class ImpactTracker {
     if (this.kicks.size > 64) for (const [id] of this.kicks) if (!this.live(id)) this.kicks.delete(id);
   }
 
+  clear(): void { this.kicks.clear(); }
+
   /** `from` is the direction the damage travels (attacker → victim, world coordinates). strength 0..1. */
   hit(victimId: number, fromX: number, fromY: number, strength = 1): void {
     const d = unit(fromX, fromY);
     this.set(victimId, { ms: IMPACT.victimMs, dx: d.x, dy: d.y, push: IMPACT.victimPush * strength, jitter: IMPACT.jitter * strength, flash: strength });
+    this.onJolt?.({ kind: 'hit', id: victimId, dx: d.x, dy: d.y, strength });
   }
 
   /** The shooter's recoil: pushed back against its aim (aim = the direction it fired in). */
   recoil(actorId: number, aimX: number, aimY: number): void {
     const d = unit(aimX, aimY);
     this.set(actorId, { ms: IMPACT.shooterMs, dx: -d.x, dy: -d.y, push: IMPACT.shooterRecoil, jitter: IMPACT.jitter * 0.4, flash: 0 }, true);
+    this.onJolt?.({ kind: 'recoil', id: actorId, dx: -d.x, dy: -d.y, strength: 1 });
   }
 
   /** A sword swing: the attacker lunges along the swing. */
   lunge(actorId: number, aimX: number, aimY: number): void {
     const d = unit(aimX, aimY);
     this.set(actorId, { ms: IMPACT.shooterMs, dx: d.x, dy: d.y, push: IMPACT.swordLunge, jitter: IMPACT.jitter * 0.5, flash: 0 }, true);
+    this.onJolt?.({ kind: 'lunge', id: actorId, dx: d.x, dy: d.y, strength: 1 });
   }
 
   private set(id: number, k: Omit<Kick, 't0' | 'f0'>, weak = false): void {
@@ -118,6 +127,7 @@ export class ScreenShake {
   constructor(private now: () => number = () => (typeof performance !== 'undefined' ? performance.now() : Date.now())) {}
 
   beginFrame(): void { this.frame++; }
+  clear(): void { this.t0 = this.hurtAt = -1e9; this.mag = this.hurt = 0; this.f0 = -99; }
 
   /** The player's Main was hurt: tremor proportional to the damage (0..1). */
   hurtMain(strength: number): void {

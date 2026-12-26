@@ -22,6 +22,8 @@ export const MAIN = {
   shield: 25,
   forward: 4.0,
   radius: 0.5,
+  /** holding Shift: forward only, as fast as a soldier (rules version 2; since version 3 limited by SPRINT) */
+  sprint: 1.5,
   accel: 12, // m/s^2 (4.3)
   turnRate: deg(180), // rad/s
   damageMult: 1.0,
@@ -75,7 +77,7 @@ export const VISION = {
   lastKnown: sec(3.0),
   perceptionInterval: 6, // ticks between an actor's visibility refreshes (10 Hz, staggered by id)
   sampleInset: 0.96, // boundary samples placed just inside the collider
-  tieEpsilon: 0.001, // 1 mm — solid cover wins ties (6.5)
+  tieEpsilon: 0.001, // 1 mm: solid cover wins ties, for sight, shots and the computer players' lanes (6.5)
 };
 
 // ---------------------------------------------------------------- Shield (7, R6)
@@ -84,14 +86,32 @@ export const SHIELD = {
   regenDelay: sec(8.0),
   mainRegen: 2.5,
   soldierRegen: 1.0,
-  pressConsumption: 1.25,
 };
+/** Touching an enemy: the side it touches pays, `shieldDamage` where the shield covers it (more or less with the shield's bonuses, as for any blow; rules version 4), otherwise `bodyDamage`. */
 export const CONTACT = {
   bodyDamage: 5,
   shieldDamage: 1,
   pairCooldown: sec(1.0),
   rearmSeparation: 0.1,
 };
+
+/** The Main's presence (rules version 2): soldiers near their own living Main hold more with their shield and aim better. The nearer ring counts alone, not on top of the other.
+ *  `shield`: how much more a shield takes before it is gone. `spread`: what is left of the rifle's spread. */
+export interface Ring { radius: number; shield: number; spread: number }
+export const AURA: readonly Ring[] = [
+  { radius: 6, shield: 1.2, spread: 0.5 }, // wide enough for the soldiers without a squad, who stand 5.5 m from the Main in the defensive stance
+  { radius: 7, shield: 1.1, spread: 0.8 },
+];
+/** The rings of a match: none in version 1, the inner one 5 m wide until version 3. */
+export const auraRings = (rules: Rules): readonly Ring[] => (rules < 2 ? [] : rules < 4 ? OLD_AURA : AURA);
+const OLD_AURA: readonly Ring[] = [{ ...AURA[0], radius: 5 }, AURA[1]];
+/** What a sprint costs (rules version 3): 5 s of breath, 15 s until it is back. Breath not used stays; what was used comes back at a third of the speed, so half a sprint needs half the
+ *  rest. Who runs out of breath has to wait until all of it is back. While sprinting the Main's shield takes 10 % less before it is gone. */
+export const SPRINT = { duration: sec(5), cooldown: sec(15), shield: 0.9 };
+/** Which rules a match is played by. Version 1 is the game before the richer supply, the Main's presence and sprinting; in version 2
+ *  a sprint cost nothing and computer players fetched the crate only for its ammunition; until version 3 the inner ring was 5 m wide and touching an enemy cost every shield the same. Replays keep the rules they were played by. */
+export type Rules = 1 | 2 | 3 | 4;
+export const RULES: Rules = 4;
 
 // ---------------------------------------------------------------- Healing (7.5, R6.4)
 export const HEAL = {
@@ -116,7 +136,11 @@ export const WAVE = {
 };
 export const SUPPLY = {
   interval: sec(30),
+  /** ammunition */
   mainRestore: 20,
+  /** rules version 2: the crate also brings 1 to 3 soldiers and gives back 20 to 35 % of full health and shield, both drawn anew each time */
+  soldiers: [1, 3],
+  restore: [0.2, 0.35],
   pickupRadius: 1.2,
   soldierRefill: 6,
   soldierRefillCooldown: sec(20),
@@ -160,10 +184,10 @@ export const LOCAL_AI = {
   pathBudgetExpansions: 6000, // deterministic stand-in for the 150 ms planning budget
 };
 export const SQUAD_CONTROL_INTERVAL = 30; // 2 Hz squad tactical controller (1–5 Hz)
-export const SLAI_STRATEGY_HZ = { min: 0.5, max: 2 };
 
 // ---------------------------------------------------------------- Match (14, R11)
 export const LAST_STAND = { hpBelow: 10, duration: sec(30) };
+/** The names of a match's phases, for the screen only: until these ticks it is early, then middle, then late. */
 export const PHASES = { earlyEnd: sec(120), middleEnd: sec(300) };
 
 // ---------------------------------------------------------------- Arena

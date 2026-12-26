@@ -128,7 +128,24 @@ def squad_actions(obs: dict, sit: dict, sq: dict, objective: str, lane: str | No
     return out
 
 
-def main_actions(obs: dict, sit: dict, objective: str) -> list[dict]:
+def ordered_actions(obs: dict, sq: dict, order: dict) -> list[dict]:
+    """The commands for one squad's part in the team plan (``plan.TeamPlanner.orders``); only what differs from its current orders."""
+    slot, out, cur, target = sq["slot"], [], sq["move"], order["target"]
+    if sq["doctrine"] != order["doctrine"]:
+        out.append(make_action("SetDoctrine", obs, squad=slot, doctrine=order["doctrine"]))
+    if sq["formation"] != order["formation"]:
+        out.append(make_action("SetFormation", obs, squad=slot, formation=order["formation"]))
+    if not (cur["kind"] == "Move" and math.hypot(cur["x"] - order["dest"]["x"], cur["y"] - order["dest"]["y"]) < 2.0):
+        out.append(make_action("MoveSquad", obs, squad=slot, destination=order["dest"]))
+    if target is None:
+        if sq["target"]["kind"] != "none":
+            out.append(make_action("SetTarget", obs, squad=slot, target={"kind": "none"}))
+    elif sq["target"]["id"] != target["id"]:
+        out.append(make_action("SetTarget", obs, squad=slot, target={"id": target["id"], "kind": "unit"}))
+    return out
+
+
+def main_actions(obs: dict, sit: dict, objective: str, order: dict | None = None) -> list[dict]:
     me, d = sit["me"], sit["dir"]
     zone = sit["zone"]
     s1 = obs["squads"][0]
@@ -137,6 +154,8 @@ def main_actions(obs: dict, sit: dict, objective: str) -> list[dict]:
         return make_action("MainGoal", obs, actor=me["id"], goal=kind, destination=dest,
                            target={"id": tid} if tid is not None else None, ttl=240)
 
+    if order is not None:
+        return [goal(order["kind"], order["dest"], order["target"])]
     if objective == "Retreat":
         return [goal("Retreat", _dest(obs, clamp(me["x"] - d * 10, zone["x0"] + 1, zone["x1"] - 1), clamp(me["y"], 10, obs["terrain"]["height"] - 10)))]
     if objective == "Resupply" and sit["pickup"]:

@@ -23,7 +23,7 @@ class Service:
     """A ``slai.server`` subprocess (lite agents unless told otherwise) with its own learner state directory."""
 
     def __init__(self, port: int, learning: str = "off", state_dir: str | None = None, adaptive: str | None = None, hyper: dict | None = None,
-                 batch: int = 4, shaping: float = 0.3, seed: int = 0, agents: str = "lite", env: dict | None = None, log: str | None = None) -> None:
+                 batch: int = 4, shaping: float = 0.3, seed: int = 0, agents: str = "lite", env: dict | None = None, log: str | None = None, extra: tuple[str, ...] = ()) -> None:
         self.port, self.url = port, f"http://127.0.0.1:{port}"
         cmd = [sys.executable, "-m", "slai.server", "--agents", agents, "--port", str(port), "--quiet", "--learning", learning]
         if state_dir:
@@ -32,7 +32,7 @@ class Service:
             cmd += ["--adaptive", adaptive]
         if hyper:
             cmd += ["--learning-hyper", json.dumps(hyper)]
-        cmd += ["--learning-batch", str(batch), "--learning-shaping", str(shaping), "--learning-seed", str(seed)]
+        cmd += ["--learning-batch", str(batch), "--learning-shaping", str(shaping), "--learning-seed", str(seed), *extra]
         self.log = open(log or os.devnull, "ab")
         self.proc = subprocess.Popen(cmd, cwd=ROOT, env={**os.environ, **(env or {})}, stdout=self.log, stderr=self.log)
         deadline = time.time() + 60
@@ -61,11 +61,11 @@ class Service:
 
 
 def play(mode: str, n: int, seed0: int, url: str | None = None, out: str | None = None, urls: tuple[str, str] | None = None,
-         difficulty: str = "hard", max_sec: int = 300, learn: bool = True, slai_team: int = 1) -> list[dict]:
+         difficulty: str = "hard", max_sec: int = 300, learn: bool = True, slai_team: int = 1, game_map: str = "crossroads") -> list[dict]:
     """Run ``n`` real engine matches; returns one summary dict per match (also appended to ``out`` as JSON lines)."""
     out = out or os.path.join("/tmp", f"play-{os.getpid()}-{time.time_ns()}.jsonl")
     cmd = ["tsx", "src/tools/headless.ts", "--matches", str(n), "--seed", str(seed0), "--mode", mode, "--difficulty", difficulty,
-           "--max-sec", str(max_sec), "--json", out, "--slai-team", str(slai_team)]
+           "--max-sec", str(max_sec), "--json", out, "--slai-team", str(slai_team), "--map", game_map]
     if url:
         cmd += ["--url", url]
     if urls:

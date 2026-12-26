@@ -15,6 +15,9 @@ Protocol (all numbers come from real headless engine matches; nothing is simulat
   checks     evaluation never trains (parameter hash / training step / optimizer steps unchanged), restore determinism
              (two independent restores play identical games), candidate vs imitation head to head via --url-green/--url-red
 
+With ``--pool`` the learner trains against several opponents in turn (the scripted baseline, the policy before the team plan, itself) on all maps, and the gate is a
+head-to-head on held-out seeds and all maps between the candidate and the player in production, because against the scripted baseline alone there is nothing left to gain.
+
 Usage:  python tools/learning_experiment.py --out /tmp/exp --configs '[{"name":"c1","hyper":{...}}]'
 """
 from __future__ import annotations
@@ -29,6 +32,9 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from learning_lib import ROOT, Service, fresh_dir, paired_diff, per_seed, play, score, slai_score, summarize, wilson  # noqa: E402
+
+
+POOL = ("scripted", "frozen", "self")
 
 
 def mirrored(url: str, seeds: int, seed0: int, out: str, learn: bool, **kw) -> list[dict]:
@@ -52,21 +58,31 @@ def train(cfg: dict, args, workdir: str, port: int) -> dict:
     d = fresh_dir(workdir)
     svc = Service(port, "train", d + "/state", d + "/adaptive.json", cfg["hyper"], cfg.get("batch", 4), cfg.get("shaping", 0.3), cfg.get("seed", 1),
                   env={"SLAI_ROOT": args.slai_root}, log=d + "/service.log")
+    frozen = Service(port + 1, "off", None, d + "/adaptive-frozen.json", env={"SLAI_ROOT": args.slai_root}, extra=("--no-plan",)) if args.pool else None
     rows, curve = [], []
     t0 = time.time()
     try:
         chunk = 20
         for i in range(0, args.train_games, chunk):
-            part = play("slai", chunk, 100000 + i, svc.url, d + "/train.jsonl", slai_team=1)
+            kind = POOL[i // chunk % len(POOL)] if args.pool else "scripted"
+            more = {"max_sec": 600, "game_map": "all"} if args.pool else {}
+            if kind == "scripted":
+                part = play("slai", chunk, 100000 + i, svc.url, d + "/train.jsonl", slai_team=1, **more)
+            else:
+                other = frozen.url if kind == "frozen" else svc.url
+                part = play("selfplay", chunk, 100000 + i, urls=(svc.url, other) if i // chunk % 2 else (other, svc.url), out=d + "/train.jsonl", **more)
             rows += part
             s = svc.get("/v1/learning")
-            curve.append({"games": i + chunk, "scoreRate": summarize(part)["scoreRate"], "optimizerSteps": s["pipeline"]["optimizerSteps"],
+            curve.append({"games": i + chunk, "opponent": kind, "scoreRate": summarize(part)["scoreRate"] if kind == "scripted" else None,  # the other games are SLAI on both sides
+                          "optimizerSteps": s["pipeline"]["optimizerSteps"],
                           "heads": {h: {"step": v["trainingStep"], "paramDelta": v["lastUpdate"]["param_delta_norm"], "grad": v["lastUpdate"]["grad_norm"]}
                                     for h, v in s["heads"].items()}})
-            print(f"[train {cfg['name']}] {i + chunk}/{args.train_games} last{chunk}={curve[-1]['scoreRate']:.2f} steps={curve[-1]['optimizerSteps']}", flush=True)
+            print(f"[train {cfg['name']}] {i + chunk}/{args.train_games} against {kind}: {'-' if kind != 'scripted' else format(curve[-1]['scoreRate'], '.2f')} steps={curve[-1]['optimizerSteps']}", flush=True)
         final = svc.get("/v1/learning")
     finally:
         svc.stop(graceful=True)  # SIGTERM: flush + checkpoint
+        if frozen:
+            frozen.stop()
     return {"config": cfg, "seconds": round(time.time() - t0), "curve": curve, "trainSummary": summarize(rows), "stateDir": d + "/state",
             "pipeline": final["pipeline"], "ledger": final["ledger"], "heads": {h: {k: v[k] for k in ("trainingStep", "consumedEpisodes", "parameterHash", "checkpointId")} for h, v in final["heads"].items()}}
 
@@ -105,7 +121,7 @@ def parallel(jobs: list) -> list:
     return out
 
 
-def head_to_head(cand_state: str, seeds: int, seed0: int, args, port: int, out: str) -> dict:
+def head_to_head(cand_state: str, seeds: int, seed0: int, args, port: int, out: str, **more) -> dict:
     """Candidate (evaluate) against the imitation policy, both through the same engine; each seed on both sides."""
     work = fresh_dir(out + "/h2h")
     shutil.copytree(cand_state, work + "/state")
@@ -115,7 +131,7 @@ def head_to_head(cand_state: str, seeds: int, seed0: int, args, port: int, out: 
     try:
         for cand_green in (True, False):
             urls = (a.url, b.url) if cand_green else (b.url, a.url)
-            part = play("selfplay", seeds, seed0, urls=urls, out=work + "/games.jsonl", learn=False)
+            part = play("selfplay", seeds, seed0, urls=urls, out=work + "/games.jsonl", learn=False, **more)
             for r in part:
                 r["candTeam"] = 0 if cand_green else 1
             rows += part
@@ -147,6 +163,7 @@ def main() -> None:
     ap.add_argument("--slai-root", default=os.environ.get("SLAI_ROOT", ""))
     ap.add_argument("--port", type=int, default=19100)
     ap.add_argument("--skip-test", action="store_true")
+    ap.add_argument("--pool", action="store_true", help="train against several opponents on all maps; gate head to head against production")
     args = ap.parse_args()
     os.environ["SLAI_ROOT"] = args.slai_root
     out = os.path.abspath(args.out)
@@ -167,6 +184,20 @@ def main() -> None:
     report["training"] = {t["config"]["name"]: {k: v for k, v in t.items() if k != "config"} | {"config": t["config"]} for t in trained if "error" not in t}
     report["trainingFailures"] = [t for t in trained if "error" in t]
     save()
+
+    if args.pool:
+        done = [t for t in trained if "error" not in t]
+        heads = parallel([(lambda t=t, k=k: head_to_head(t["stateDir"], args.val_seeds, 20000, args, args.port + 100 + 10 * k, out + f"/{t['config']['name']}", max_sec=600, game_map="all"))
+                          for k, t in enumerate(done)])
+        report["headToHeadValidation"] = {t["config"]["name"]: h for t, h in zip(done, heads)}
+        ok = {n: h for n, h in report["headToHeadValidation"].items() if "error" not in h}
+        best = max(ok, key=lambda n: ok[n]["vsEven"]["mean"]) if ok else None
+        promote = best is not None and ok[best]["vsEven"]["ci95"][0] > args.gate_lower
+        report["decision"] = {"selected": best, "gate": f"lower 95% bound of (score - 0.5) against production > {args.gate_lower}", "promoted": promote,
+                              "action": "candidate promoted" if promote else "ROLLED BACK: production plays without the learned policy, as before"}
+        save()
+        print(json.dumps({k: report[k] for k in ("headToHeadValidation", "decision")}, indent=1, default=str))
+        return
 
     # 2. validation: imitation, untrained-evaluate, and every candidate
     jobs = [lambda: evaluate_arm("val-imitation", None, "off", args.val_seeds, 20000, args, args.port + 100, out),

@@ -1,3 +1,15 @@
+import { DT, MAIN } from '../engine/constants.js';
+import { Drive } from './drive.js';
+/** The same hints for the two ways to play: with mouse and keyboard, and by touch on a phone. */
+export const HINTS = {
+    keys: {
+        follow: 'Follow: right-click an ally', leader: 'Leader: right-click a squad member', squad: 'Select a squad first (keys 1–9)', none: 'Shift+number needs selected soldiers (Ctrl+click or Ctrl+drag)',
+    },
+    touch: {
+        follow: 'Follow: tap an ally', leader: 'Leader: tap a squad member', squad: 'Tap a squad number first', none: 'Select soldiers first: tap them or draw a box',
+    },
+};
+const GONE = 'That unit is not in sight any more';
 const FORMATIONS = ['Compact', 'Line', 'Spread'];
 const DOCTRINE_KEYS = { KeyZ: 'Defend', KeyX: 'Press', KeyC: 'Harass', KeyV: 'Disengage' };
 /**
@@ -5,6 +17,7 @@ const DOCTRINE_KEYS = { KeyZ: 'Defend', KeyX: 'Press', KeyC: 'Harass', KeyV: 'Di
  * Pure logic: no DOM access, so it is driven identically by the browser layer and by tests.
  *
  *   W/S/A/D      move / rotate           Left click        rifle fire or Wide Swipe (held = repeat)
+ *   Shift (held) sprint forward
  *   Shift+click  Focused Thrust (sword)  Tab / R           switch mode / reload
  *   Q / E        Defensive / Offensive   1–9               select squad
  *   Shift+1–9    create/replace squad from the selection
@@ -18,15 +31,24 @@ export class HumanController {
     m;
     team;
     notify;
+    hints;
     selection = new Set();
     selectedSquad = 0;
     targetMode = 'none';
     held = { w: false, a: false, s: false, d: false };
+    run = false; // Shift is held
+    /** a touch stick, on top of the keys */
+    drive = new Drive();
+    tilt = { throttle: 0, turn: 0, sprint: false }; // what the stick asks for in this tick
+    turning = 1;
+    steered = false;
+    steering = 0; // radians the mouse still asks the Main to turn
     fireHeld = 'none';
-    constructor(m, team, notify = () => { }) {
+    constructor(m, team, notify = () => { }, hints = HINTS.keys) {
         this.m = m;
         this.team = team;
         this.notify = notify;
+        this.hints = hints;
     }
     // ------------------------------------------------------------------ helpers
     send(cmd) {
@@ -54,10 +76,41 @@ export class HumanController {
         return best;
     }
     // ------------------------------------------------------------------ held-key movement
+    get throttle() { return Math.max(-1, Math.min(1, (this.held.w ? 1 : 0) - (this.held.s ? 1 : 0) + this.tilt.throttle)); }
+    /** Only when driving forward: Shift alone, or with a click or a number, is no sprint. */
+    get sprint() { return (this.run || this.tilt.sprint) && this.throttle > 0; }
+    /** The stick of a phone (see drive.ts): `push` numbers its touches, `angle` is clockwise from the way the Main faced when it was pushed (null: in its middle), `power` 0..1,
+     *  `turning` 0..1 the part of the turning speed that may be used. */
+    stick(push, angle, power, sprint = false, turning = 1) {
+        this.drive.set(push, angle, power, sprint, this.main.theta);
+        this.turning = turning;
+        this.followStick();
+    }
+    followStick() {
+        const to = this.drive.controls(this.main.theta, this.turning), was = this.tilt;
+        if (to.throttle === was.throttle && to.turn === was.turn && to.sprint === was.sprint)
+            return;
+        this.tilt = to;
+        this.applyControls();
+    }
     applyControls() {
-        const throttle = (this.held.w ? 1 : 0) - (this.held.s ? 1 : 0);
-        const turn = (this.held.d ? 1 : 0) - (this.held.a ? 1 : 0); // +1 = clockwise on screen (y-down)
-        this.m.setControls(this.team, throttle, turn);
+        const throttle = this.throttle;
+        const turn = Math.max(-1, Math.min(1, (this.held.d ? 1 : 0) - (this.held.a ? 1 : 0) + this.tilt.turn)); // +1 = clockwise on screen (y-down)
+        this.m.setControls(this.team, throttle, turn, this.sprint);
+    }
+    /** First person: turn the Main by this many radians (positive = clockwise from above). It turns no faster than with the keys, so a wide sweep is made up over the next ticks. */
+    steer(angle) {
+        this.steering = Math.max(-1, Math.min(1, this.steering + angle));
+    }
+    applySteering() {
+        if (this.steering === 0)
+            return;
+        const step = MAIN.turnRate * DT, turn = Math.max(-1, Math.min(1, this.steering / step));
+        this.m.setControls(this.team, this.throttle, turn, this.sprint);
+        this.steering -= turn * step;
+        this.steered = true;
+        if (Math.abs(this.steering) < 1e-9)
+            this.steering = 0;
     }
     // ------------------------------------------------------------------ keyboard
     /** Returns true when the key was consumed (caller should preventDefault). `code` is KeyboardEvent.code. */
@@ -68,6 +121,11 @@ export class HumanController {
                 this.held[k] = true;
                 this.applyControls();
             }
+            return true;
+        }
+        if (code === 'ShiftLeft' || code === 'ShiftRight') {
+            this.run = true;
+            this.applyControls();
             return true;
         }
         if (repeat)
@@ -89,23 +147,23 @@ export class HumanController {
                 if (!this.requireSquad())
                     return true;
                 this.targetMode = this.targetMode === 'follow' ? 'none' : 'follow';
-                this.notify(this.targetMode === 'follow' ? 'Follow: right-click an ally' : 'Targeting cancelled', 'info');
+                this.notify(this.targetMode === 'follow' ? this.hints.follow : 'Targeting cancelled', 'info');
                 return true;
             case 'KeyL':
                 if (!this.requireSquad())
                     return true;
                 this.targetMode = this.targetMode === 'leader' ? 'none' : 'leader';
-                this.notify(this.targetMode === 'leader' ? 'Leader: right-click a squad member' : 'Targeting cancelled', 'info');
+                this.notify(this.targetMode === 'leader' ? this.hints.leader : 'Targeting cancelled', 'info');
                 return true;
             case 'KeyH':
                 if (this.requireSquad())
                     this.send({ t: 'SquadHold', slot: this.selectedSquad });
                 return true;
             case 'KeyG':
-                if (this.requireSquad()) {
-                    const cur = this.m.teams[this.team].squads[this.selectedSquad - 1].formation;
-                    this.send({ t: 'SquadFormation', slot: this.selectedSquad, formation: FORMATIONS[(FORMATIONS.indexOf(cur) + 1) % FORMATIONS.length] });
-                }
+                if (this.selectedSquad)
+                    this.formation(FORMATIONS[(FORMATIONS.indexOf(this.m.teams[this.team].squads[this.selectedSquad - 1].formation) + 1) % FORMATIONS.length]);
+                else
+                    this.requireSquad();
                 return true;
             default:
                 break;
@@ -130,6 +188,10 @@ export class HumanController {
         return false;
     }
     keyUp(code) {
+        if (code === 'ShiftLeft' || code === 'ShiftRight') {
+            this.run = false;
+            this.applyControls();
+        }
         if (code === 'KeyW' || code === 'KeyA' || code === 'KeyS' || code === 'KeyD') {
             this.held[code.slice(3).toLowerCase()] = false;
             this.applyControls();
@@ -147,15 +209,24 @@ export class HumanController {
     /** Release every held input (window blur, pause, match end). */
     releaseAll() {
         this.held = { w: false, a: false, s: false, d: false };
+        this.drive.rest();
+        this.tilt = { throttle: 0, turn: 0, sprint: false };
+        this.run = false;
         this.fireHeld = 'none';
+        this.steering = 0;
         this.applyControls();
     }
     requireSquad() {
         if (!this.selectedSquad) {
-            this.notify('Select a squad first (keys 1–9)', 'warn');
+            this.notify(this.hints.squad, 'warn');
             return false;
         }
         return true;
+    }
+    /** Give the selected squad this formation. */
+    formation(formation) {
+        if (this.requireSquad())
+            this.send({ t: 'SquadFormation', slot: this.selectedSquad, formation });
     }
     assignSquad(slot) {
         const ids = [...this.selection].filter((id) => {
@@ -163,7 +234,7 @@ export class HumanController {
             return a && a.alive && a.team === this.team && a.kind === 'soldier';
         });
         if (!ids.length) {
-            this.notify('Shift+number needs selected soldiers (Ctrl+click or Ctrl+drag)', 'warn');
+            this.notify(this.hints.none, 'warn');
             return;
         }
         if (ids.length > 10) {
@@ -179,16 +250,7 @@ export class HumanController {
     mouseDown(wx, wy, button, mods) {
         if (button === 0) {
             if (mods.ctrl) {
-                const a = this.actorAt(wx, wy, 0.8);
-                if (!mods.shift)
-                    this.selection.clear();
-                if (a && a.team === this.team && a.kind === 'soldier') {
-                    if (this.selection.has(a.id) && mods.shift)
-                        this.selection.delete(a.id);
-                    else
-                        this.selection.add(a.id);
-                    this.selectedSquad = 0;
-                }
+                this.pick(this.actorAt(wx, wy, 0.8), mods.shift);
                 return;
             }
             // normal combat click: never selects (15.1)
@@ -206,6 +268,39 @@ export class HumanController {
         if (button === 2)
             this.rightClick(wx, wy, mods);
     }
+    /** Select one own soldier; `additive` adds it to the selection or takes it out. */
+    pick(a, additive) {
+        if (!additive)
+            this.selection.clear();
+        if (a && a.team === this.team && a.kind === 'soldier') {
+            if (this.selection.has(a.id) && additive)
+                this.selection.delete(a.id);
+            else
+                this.selection.add(a.id);
+            this.selectedSquad = 0;
+        }
+    }
+    // ------------------------------------------------------------------ touch: the finger's own page has already decided what it is on
+    /** A unit the player may name: an own one, or an enemy in sight. For everything else the answer is the same, whether it is hidden, dead or never existed. */
+    known(id) {
+        const a = this.m.actors.get(id);
+        return a && a.alive && (a.team === this.team || this.m.teams[this.team].teamVisible.has(id)) ? a : null;
+    }
+    tapSelect(id, additive) {
+        this.pick(this.known(id), additive);
+    }
+    /** What a right click on this unit does. */
+    tapUnit(id) {
+        const a = this.known(id);
+        if (a)
+            this.orderAt(a, a.x, a.y, { shift: false, ctrl: false });
+        else
+            this.notify(GONE, 'warn');
+    }
+    /** What a right click on this open ground does; `rally` = with Shift. */
+    tapGround(x, y, rally) {
+        this.orderAt(null, x, y, { shift: rally, ctrl: false });
+    }
     mouseUp(button) {
         if (button === 0)
             this.fireHeld = 'none';
@@ -222,8 +317,27 @@ export class HumanController {
         if (this.selection.size)
             this.selectedSquad = 0;
     }
+    /** The 3D view's selection box: the soldiers inside it on the screen. */
+    selectUnits(ids, additive) {
+        if (!additive)
+            this.selection.clear();
+        for (const id of ids) {
+            const a = this.m.actors.get(id);
+            if (a && a.alive && a.team === this.team && a.kind === 'soldier')
+                this.selection.add(id);
+        }
+        if (this.selection.size)
+            this.selectedSquad = 0;
+    }
     /** Called once per simulation tick: held primary button repeats the attack at the weapon's own cadence. */
     onTick() {
+        if (this.steered && this.steering === 0) {
+            this.steered = false;
+            this.applyControls();
+        } // the mouse stands still: back to what the keys say
+        this.applySteering();
+        if (this.drive.active)
+            this.followStick();
         if (this.fireHeld === 'none' || !this.main.alive)
             return;
         const sword = this.main.mode === 'sword';
@@ -235,6 +349,9 @@ export class HumanController {
             this.m.mainAction(this.team, sword ? 'swipe' : 'fire');
     }
     rightClick(wx, wy, mods) {
+        this.orderAt(this.actorAt(wx, wy), wx, wy, mods);
+    }
+    orderAt(hit, wx, wy, mods) {
         if (!this.requireSquad())
             return;
         const slot = this.selectedSquad;
@@ -244,7 +361,6 @@ export class HumanController {
             this.targetMode = 'none';
             return;
         }
-        const hit = this.actorAt(wx, wy);
         if (this.targetMode === 'follow') {
             if (hit && hit.team === this.team && !sq.members.includes(hit.id)) {
                 this.send({ t: 'SquadFollow', slot, targetId: hit.id });

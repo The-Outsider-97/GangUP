@@ -1,16 +1,18 @@
 import { applyHealing, tryFire, trySword, tryReload, switchMode, expireTimers } from './combat.js';
-import { makeArena } from './arena.js';
-import { DT, LAST_STAND, LOCAL_AI, MAIN, RIFLE, SOLDIER, SQUAD, SQUAD_CONTROL_INTERVAL, START_SOLDIERS, SUPPLY, WAVE, } from './constants.js';
+import { DEFAULT_MAP, makeArena } from './arena.js';
+import { DT, LAST_STAND, LOCAL_AI, MAIN, RIFLE, RULES, SOLDIER, SQUAD, SQUAD_CONTROL_INTERVAL, START_SOLDIERS, SUPPLY, WAVE, } from './constants.js';
 import { resolveCollisions } from './collision.js';
 import { executeCommand } from './commands.js';
 import { expireStreaks, processSupply, processWave, registerStreakKill } from './economy.js';
 import { defaultMainGoal, thinkMain } from './mainAI.js';
-import { stepMovement } from './movement.js';
+import { SPRINT_BREATH, stepMovement, updateSprint } from './movement.js';
 import { NavGrid } from './pathfinding.js';
 import { Rng, deriveSeed } from './rng.js';
 import { thinkSoldier } from './soldierAI.js';
 import { newSquad, onActorDeath, squadControl } from './squads.js';
 import { refreshVisibility } from './visibility.js';
+/** The teams played by people, in order. */
+export const humansOf = (c) => [0, 1].filter((t) => c.humanTeam === t || !!c.humanTeams?.includes(t));
 const KEY_EVENTS = new Set(['kill', 'wave', 'streakStart', 'streakEnd', 'pickupSpawn', 'pickupTaken', 'end', 'stance', 'overload']);
 function blankAI() {
     return {
@@ -46,6 +48,8 @@ export class Match {
     config;
     rngSpread;
     rngSpawn;
+    rngSupply;
+    rules;
     tick = 0;
     actors = new Map();
     /** living actors in stable ID order (dead actors stay reachable via `actors` for ID lookups) */
@@ -68,10 +72,13 @@ export class Match {
         this.seed = config.seed >>> 0;
         this.episodeId = config.episodeId ?? `seed-${this.seed}`;
         this.rngSpread = new Rng(deriveSeed(this.seed, 'spread'));
+        this.rngSupply = new Rng(deriveSeed(this.seed, 'supply'));
+        this.rules = config.rules ?? RULES;
         this.rngSpawn = new Rng(deriveSeed(this.seed, 'spawn'));
-        this.arena = makeArena();
+        this.arena = makeArena(config.map ?? DEFAULT_MAP);
         this.nav = new NavGrid(this.arena);
-        this.replay = { version: 1, seed: this.seed, config: { humanTeam: config.humanTeam, episodeId: this.episodeId }, inputs: [], events: [] };
+        const humans = humansOf(config), two = humans.length === 2; // a match with one person is still written as version 1, exactly as before
+        this.replay = { version: two ? 2 : 1, seed: this.seed, config: { humanTeam: two ? null : humans[0] ?? null, ...(two ? { humanTeams: humans } : {}), episodeId: this.episodeId, map: this.arena.id, ...(this.rules > 1 ? { rules: this.rules } : {}) }, inputs: [], events: [] };
         const mkTeam = (id) => ({
             id,
             mainId: -1,
@@ -85,8 +92,9 @@ export class Match {
             mainGoal: { kind: 'HoldNear', x: 0, y: 0, targetId: -1, issuedAt: 0, expiresAt: Number.MAX_SAFE_INTEGER },
             collapseStart: -1,
             surrendered: false,
-            humanControlled: config.humanTeam === id,
+            humanControlled: humans.includes(id),
             controls: { throttle: 0, turn: 0 },
+            sprint: false,
             waves: [],
             aiGeneration: 0,
             soldiersSpawned: 0,
@@ -132,6 +140,10 @@ export class Match {
             lastHealTick: -1_000_000,
             throttle: 0,
             turn: 0,
+            sprint: false,
+            running: false,
+            breath: SPRINT_BREATH,
+            winded: false,
             wantFire: false,
             wantSwipe: false,
             wantThrust: false,
@@ -192,12 +204,14 @@ export class Match {
             this.replay.inputs.push({ tick: this.tick, team: env.team, kind: 'cmd', data: env.cmd });
     }
     /** Held-key movement for a human Main: throttle -1..1 (S..W) and turn -1..1 (A..D). */
-    setControls(team, throttle, turn) {
-        const c = this.teams[team].controls;
-        if (c.throttle !== throttle || c.turn !== turn) {
+    setControls(team, throttle, turn, sprint = false) {
+        const ts = this.teams[team], c = ts.controls;
+        sprint &&= this.rules >= 2;
+        if (c.throttle !== throttle || c.turn !== turn || ts.sprint !== sprint) {
+            ts.sprint = sprint;
             c.throttle = throttle;
             c.turn = turn;
-            this.replay.inputs.push({ tick: this.tick, team, kind: 'ctl', data: { throttle, turn } });
+            this.replay.inputs.push({ tick: this.tick, team, kind: 'ctl', data: { throttle, turn, ...(sprint ? { sprint } : {}) } });
         }
     }
     /** One-shot Main action from the player (rifle fire / swipe / thrust / reload / mode switch). */
@@ -249,10 +263,13 @@ export class Match {
             if (ts.humanControlled) {
                 main.throttle = ts.controls.throttle;
                 main.turn = ts.controls.turn;
+                main.sprint = ts.sprint;
             }
             else if ((t + main.id) % LOCAL_AI.controllerInterval === 0)
                 thinkMain(this, main);
         }
+        for (const ts of this.teams)
+            updateSprint(this, this.actors.get(ts.mainId));
         if (t % SQUAD_CONTROL_INTERVAL === 0)
             squadControl(this);
         for (const a of this.live) {

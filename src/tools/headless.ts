@@ -7,11 +7,15 @@
  *
  * Modes: baseline (scripted vs scripted), slai (SLAI vs scripted, sides alternate), selfplay (SLAI vs SLAI; both teams are
  * separate episodes). `--url-green` / `--url-red` send a team to a different SLAI service (policy-vs-policy matches);
+ * `--map` plays on another map (`all`: each in turn, `random`: by seed).
  * `--json file` appends one summary line per match (machine-readable, for the learning experiments).
  */
+import { RULES, type Rules } from '../engine/constants.js';
 import { AIDirector, recordControllers, type DecisionRecord } from '../ai/director.js';
 import { newEpisodeId } from '../ai/episode.js';
+import { DEFAULT_MAP, MAP_IDS, parseMap, randomMap, type MapId } from '../engine/arena.js';
 import { Match } from '../engine/match.js';
+import { NavGrid } from '../engine/pathfinding.js';
 import type { Team } from '../engine/types.js';
 import * as fs from 'node:fs';
 
@@ -22,6 +26,7 @@ function arg(name: string, def: string): string {
 
 export interface MatchSummary {
   seed: number;
+  map: MapId;
   winner: Team | null;
   reason: string;
   seconds: number;
@@ -43,12 +48,18 @@ export async function runMatch(opts: {
   difficulty: 'easy' | 'normal' | 'hard';
   onDecision?: (r: DecisionRecord) => void;
   swapped?: boolean;
+  /** as the browser uses (400) to measure the real fallback rate; generous by default so that a busy machine does not change results */
+  deadlineMs?: number;
   /** report the finished episode to SLAI so it learns from it (default true; --no-learn keeps its profile untouched, e.g. for benchmarks) */
   learn?: boolean;
+  map?: MapId;
+  /** older rules, to compare with (default: the present ones) */
+  rules?: Rules;
 }): Promise<{ summary: MatchSummary; match: Match; directors: AIDirector[] }> {
-  const m = new Match({ seed: opts.seed, humanTeam: null, episodeId: newEpisodeId() });
+  const m = new Match({ seed: opts.seed, humanTeam: null, episodeId: newEpisodeId(), map: opts.map, rules: opts.rules });
   const directors = ([0, 1] as Team[]).map((t) => {
-    const d = new AIDirector(t, { difficulty: opts.difficulty, mode: opts.modes[t], baseUrl: opts.urls?.[t] ?? opts.url, deadlineMs: 1500 });
+    const d = new AIDirector(t, { difficulty: opts.difficulty, mode: opts.modes[t], baseUrl: opts.urls?.[t] ?? opts.url, deadlineMs: opts.deadlineMs ?? 1500,
+      stagger: t === 1 && opts.modes[0] === 'slai' && opts.modes[1] === 'slai' ? 0.5 : 0 });
     d.attach(m);
     if (opts.onDecision) d.onDecision = opts.onDecision;
     return d;
@@ -69,6 +80,7 @@ export async function runMatch(opts: {
     directors,
     summary: {
       seed: opts.seed,
+      map: m.arena.id,
       winner: m.result.winner,
       reason: timedOut ? 'timeout' : m.result.reason,
       seconds: (timedOut ? m.tick : m.result.tick) / 60,
@@ -83,6 +95,7 @@ export async function runMatch(opts: {
 }
 
 async function main() {
+  NavGrid.shareFields(3000);
   const n = Number(arg('matches', '10'));
   const maxSec = Number(arg('max-sec', '600'));
   const mode = arg('mode', 'baseline') as 'baseline' | 'slai' | 'selfplay';
@@ -95,6 +108,9 @@ async function main() {
   const seed0 = Number(arg('seed', '1'));
   const slaiTeam = Number(arg('slai-team', '1')) as Team;
   const learn = !process.argv.includes('--no-learn');
+  const deadlineMs = Number(arg('deadline-ms', '1500'));
+  const mapArg = arg('map', 'crossroads'); // a map, 'all' (each in turn) or 'random' (by seed)
+  const rules = Number(arg('rules', String(RULES))) as Rules;
   const log = logPath ? logPath : null;
   const wins = [0, 0];
   let draws = 0;
@@ -109,7 +125,7 @@ async function main() {
       mode === 'selfplay' ? ['slai', 'slai'] : mode === 'slai' ? (sl === 0 ? ['slai', 'baseline'] : ['baseline', 'slai']) : ['baseline', 'baseline'];
     const urls: [string, string] | undefined = urlG || urlR ? [urlG || url, urlR || url] : undefined;
     const buf: DecisionRecord[] = [];
-    const { summary, directors } = await runMatch({ seed, maxSec, modes, url, urls, difficulty, learn, onDecision: log ? (r) => buf.push(r) : undefined });
+    const { summary, directors, match } = await runMatch({ rules, seed, maxSec, modes, url, urls, difficulty, learn, deadlineMs, map: mapArg === 'all' ? MAP_IDS[i % MAP_IDS.length] : mapArg === 'random' ? randomMap(seed) : parseMap(mapArg), onDecision: log ? (r) => buf.push(r) : undefined });
     if (jsonPath) {
       const dstat = directors.map((d) => ({ team: d.team, kind: d.cfg.mode, decisions: d.stats.decisions, answered: d.stats.ok, fallback: d.stats.fallbackDecisions, avgLatencyMs: d.stats.avgLatencyMs }));
       fs.appendFileSync(jsonPath, JSON.stringify({ ...summary, mode, slaiTeam: mode === 'slai' ? sl : null, directors: dstat }) + '\n');
@@ -119,7 +135,7 @@ async function main() {
       const lines: string[] = [];
       for (const r of buf) {
         // terrain is static public information: replaced by a reference to keep self-play logs small
-        const obs = { ...r.observation, terrain: { ref: 'arena-v1' } };
+        const obs = { ...r.observation, terrain: match.arena.id === DEFAULT_MAP ? { ref: 'arena-v1' } : r.observation.terrain };
         lines.push(JSON.stringify({ seed, team: r.team, tick: r.tick, source: r.source, obs, actions: r.actions, winner: summary.winner, outcome }));
       }
       fs.appendFileSync(log, lines.join('\n') + '\n'); // synchronous: baseline-only runs never yield to the event loop

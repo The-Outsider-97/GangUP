@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { HumanController, type NoticeKind } from '../src/client/controller.js';
 import { buildHudModel, formatWaveArithmetic } from '../src/client/hudModel.js';
 import { IMPACT, ImpactTracker, ScreenShake, lowHpVignette } from '../src/client/effects.js';
+import { MatchView } from '../src/client/view.js';
 import { Renderer } from '../src/client/renderer.js';
 import { STREAK, sec } from '../src/engine/constants.js';
 import { processWave, registerStreakKill } from '../src/engine/economy.js';
@@ -223,7 +224,7 @@ test('renderer: draws a full frame, shows only visible enemies, never labels hid
   const m = fresh(82, 0);
   const d = baselineDirectors(m, [1]);
   const { canvas, calls } = mockCanvas();
-  const r = new Renderer(canvas, m, 0);
+  const r = new Renderer(canvas, m, new MatchView(m, 0));
   r.setFog(false);
   const ctl = new HumanController(m, 0);
   ctl.keyDown('Digit1', NONE);
@@ -315,7 +316,7 @@ test('low-HP vignette: off above 20, a slow pulse under 20 and a stronger one un
 test('renderer: shots and sword hits nudge both sides, only the player\'s Main shakes the camera', () => {
   const m = fresh(83, 0);
   const { canvas, calls } = mockCanvas();
-  const r = new Renderer(canvas, m, 0);
+  const r = new Renderer(canvas, m, new MatchView(m, 0));
   r.setFog(false);
   const me = m.mainOf(0), foe = m.mainOf(1);
   const soldier = m.soldiers(0)[0];

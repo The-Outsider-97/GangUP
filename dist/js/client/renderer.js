@@ -1,8 +1,12 @@
-import { RIFLE, SQUAD, SWORD, VISION, deg, ticksToSec } from '../engine/constants.js';
+import { RIFLE, SHIELD, SUPPLY, SWORD, VISION, auraRings } from '../engine/constants.js';
 import { nearestObstacle } from '../engine/geom.js';
+import { drawPointer, edgePoint } from './cameras.js';
 import { ImpactTracker, ScreenShake, lowHpVignette } from './effects.js';
+import { FlatCamera } from './flatCamera.js';
+import { LightLayer, ShotLights } from './lighting.js';
+import { OverlapMask } from './sight.js';
 /** Faction identity never relies on colour alone (15.4): Green = round outline, Red = diamond outline. */
-const COL = {
+export const COL = {
     green: '#3ddc84',
     red: '#ff5d5d',
     greenDark: '#145a37',
@@ -15,9 +19,10 @@ const COL = {
     shield: '#5cc8ff',
     warn: '#ffb020',
 };
-const teamColor = (t) => (t === 0 ? COL.green : COL.red);
+export const teamColor = (t) => (t === 0 ? COL.green : COL.red);
 const teamDark = (t) => (t === 0 ? COL.greenDark : COL.redDark);
 const MAX_FX = 600;
+const SHIELD_ARC = Math.PI - Math.acos(SHIELD.arcDot); // to each side of straight behind
 /** Deterministic little generator for particle spread (visual only; never the engine's RNG). */
 function mulberry(seed) {
     let a = seed >>> 0;
@@ -31,7 +36,8 @@ function mulberry(seed) {
 export class Renderer {
     canvas;
     m;
-    team;
+    view;
+    subject;
     ctx;
     fog = null;
     fogCtx = null;
@@ -39,29 +45,76 @@ export class Renderer {
     /** hit / recoil nudges, camera tremor and screen-edge pulses: visual only */
     impact = new ImpactTracker();
     shake = new ScreenShake();
+    /** light cast by shots: visual only, see lighting.ts */
+    lights = new ShotLights();
+    lightLayer = new LightLayer();
     frameNo = 0;
     burstSeq = 0;
-    scale = 10;
-    ox = 0;
-    oy = 0;
+    /** Where the picture is taken from; the whole arena until a player chooses otherwise. */
+    camera;
+    get scale() { return this.camera.scale; }
+    get ox() { return this.camera.ox; }
+    get oy() { return this.camera.oy; }
     cssW = 0;
     cssH = 0;
     dpr = 1;
+    /** The selection box while it is drawn, in CSS pixels. */
     dragRect = null;
-    hover = null;
     fogEnabled = true;
-    constructor(canvas, m, team) {
+    overlap;
+    lit = null; // the shared screen: where the light may fall, painted once per picture
+    constructor(canvas, m, view, subject = null) {
         this.canvas = canvas;
         this.m = m;
-        this.team = team;
+        this.view = view;
+        this.subject = subject;
+        this.camera = new FlatCamera({ arena: [m.arena.width, m.arena.height], metres: 34, lead: 0.16, pad: 14, most: 40 });
+        this.camera.calm = typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches;
         this.ctx = canvas.getContext('2d');
         this.fog = typeof document !== 'undefined' ? document.createElement('canvas') : null;
         this.fogCtx = this.fog ? this.fog.getContext('2d') : null;
-        m.listeners.push((e) => this.onEvent(e));
+        this.overlap = view.shared ? new OverlapMask() : null;
+        m.listeners.push((e) => { const known = view.event(e); if (known)
+            this.onEvent(known); });
+        view.onChange(() => this.forget());
         this.resize();
     }
     setFog(on) {
-        this.fogEnabled = on;
+        this.fogEnabled = this.view.neutral ? this.view.shared : on; // on the shared screen of two players the view decides, not the menu
+    }
+    setLighting(level) {
+        this.lights.level = level;
+        this.lights.clear();
+    }
+    /** The running effects, for the 3D view: it draws the same ones, so what may be shown is decided once, in `onEvent`. */
+    effects() {
+        const t = this.m.tick;
+        return (this.fx = this.fx.filter((f) => t - f.born <= f.life)).filter((f) => t >= f.born);
+    }
+    /** Begin a frame that the 3D view draws: the stage is cleared (the 3D picture lies behind it) and set to CSS pixels. */
+    beginOverlay() {
+        this.frameNo++;
+        this.impact.beginFrame();
+        this.shake.beginFrame();
+        this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+        this.ctx.clearRect(0, 0, this.cssW, this.cssH);
+        return this.ctx;
+    }
+    /** The screen edges and the shade of a pause, on top of everything. */
+    endOverlay(paused) {
+        this.drawVignettes(this.ctx);
+        if (paused) {
+            this.ctx.fillStyle = 'rgba(0,0,0,0.45)';
+            this.ctx.fillRect(0, 0, this.cssW, this.cssH);
+        }
+    }
+    get density() { return this.dpr; }
+    /** Another team is followed: whatever the previous view had put on the screen is not this one's to see. */
+    forget() {
+        this.fx = [];
+        this.lights.clear();
+        this.impact.clear();
+        this.shake.clear();
     }
     // ------------------------------------------------------------------ geometry
     resize() {
@@ -76,21 +129,34 @@ export class Renderer {
             this.fog.width = this.canvas.width;
             this.fog.height = this.canvas.height;
         }
-        const pad = 14;
-        const s = Math.min((this.cssW - pad * 2) / this.m.arena.width, (this.cssH - pad * 2) / this.m.arena.height);
-        this.scale = s;
-        this.ox = (this.cssW - this.m.arena.width * s) / 2;
-        this.oy = (this.cssH - this.m.arena.height * s) / 2;
+        this.camera.area(this.cssW, this.cssH);
     }
-    toWorld(px, py) {
-        return { x: (px - this.ox) / this.scale, y: (py - this.oy) / this.scale };
+    /** Another camera; the shared screen of two players has only the whole arena. */
+    look(v) { if (!this.view.neutral)
+        this.camera.set(v); }
+    toWorld(px, py) { return this.camera.toWorld(px, py); }
+    /** The own soldiers inside a box on the screen. */
+    inBox(b, team) {
+        const lx = Math.min(b.x0, b.x1), hx = Math.max(b.x0, b.x1), ly = Math.min(b.y0, b.y1), hy = Math.max(b.y0, b.y1);
+        return this.m.soldiers(team).filter((a) => { const p = this.camera.toScreen(a.x, a.y); return p.x >= lx && p.x <= hx && p.y >= ly && p.y <= hy; }).map((a) => a.id);
     }
+    /** Set the canvas so that `sx`, `sy` land where the camera shows them. */
+    aim(c, dx = 0, dy = 0) { c.setTransform(this.dpr, 0, 0, this.dpr, dx * this.dpr, dy * this.dpr); this.camera.turn(c); }
+    /** Draw something upright beside a point, however the arena is turned. */
+    upright(c, x, y, f) {
+        c.save();
+        c.translate(x, y);
+        if (this.camera.angle)
+            c.rotate(-this.camera.angle);
+        f();
+        c.restore();
+    }
+    word(c, s, x, y, down) { this.upright(c, x, y, () => c.fillText(s, 0, down)); }
     sx(x) { return this.ox + x * this.scale; }
     sy(y) { return this.oy + y * this.scale; }
     // ------------------------------------------------------------------ feedback effects (visibility-safe)
     seen(id) {
-        const a = this.m.actors.get(id);
-        return !!a && (a.team === this.team || this.m.teams[this.team].teamVisible.has(id));
+        return this.view.sees(id);
     }
     add(f) {
         this.fx.push(f);
@@ -107,7 +173,7 @@ export class Renderer {
         }
     }
     isOwnMain(id) {
-        return this.m.teams[this.team].mainId === id;
+        return this.view.ownMainId === id;
     }
     /** Effects are only generated for things the player may know about; hidden-enemy fire never reveals its origin. */
     onEvent(e) {
@@ -120,7 +186,7 @@ export class Renderer {
                     return;
                 const victim = e.victim !== undefined ? A(e.victim) : undefined;
                 const shooterKnown = this.seen(e.actor);
-                const victimMine = !!victim && victim.team === this.team;
+                const victimMine = !!victim && this.view.follows(victim.team);
                 const color = e.result === 'shield' ? COL.shield : e.result === 'body' ? '#ffffff' : e.result === 'ally' ? COL.warn : '#7d8a99';
                 const aim = Math.atan2(e.y1 - e.y0, e.x1 - e.x0);
                 if (shooterKnown) {
@@ -128,6 +194,18 @@ export class Renderer {
                     this.add({ kind: 'glow', x: e.x0 + Math.cos(aim) * 0.9, y: e.y0 + Math.sin(aim) * 0.9, r: shooter.kind === 'main' ? 0.9 : 0.6, color: '#fff2b0', born: t, life: 3 }); // muzzle flash
                     this.impact.recoil(shooter.id, e.x1 - e.x0, e.y1 - e.y0);
                 }
+                // Light: from the muzzle only when the shooter may be known, at the impact only when what was hit may be. A light that ends on something hidden
+                // would give it away, so there it runs on to where the shot would have ended without it.
+                const victimSeen = !!victim && this.seen(victim.id);
+                let lx = e.x1, ly = e.y1;
+                if (victim && !victimSeen) {
+                    const dx = Math.cos(aim), dy = Math.sin(aim);
+                    const t0 = nearestObstacle(this.m.arena.obstacles, e.x0, e.y0, dx, dy, RIFLE.range) ?? RIFLE.range;
+                    lx = e.x0 + dx * t0;
+                    ly = e.y0 + dy * t0;
+                }
+                this.lights.add({ x0: e.x0, y0: e.y0, x1: lx, y1: ly, tint: e.result === 'shield' && victimSeen ? 1 : 0, strength: shooterKnown && shooter.kind === 'main' ? 1 : 0.6,
+                    travel: shooterKnown, impact: victim ? victimSeen && (shooterKnown || victimMine) : shooterKnown && e.result === 'cover' }, t);
                 if (e.result === 'cover' && shooterKnown)
                     this.burst(e.x1, e.y1, 3, '#aab6c6', aim + Math.PI, Math.PI * 0.8, 0.07, 10);
                 if (victim && (e.result === 'body' || e.result === 'shield') && (shooterKnown || victimMine)) {
@@ -138,7 +216,7 @@ export class Renderer {
                         this.shake.hurtMain(e.result === 'shield' ? 0.2 : (e.dmg ?? 10) / 25);
                 }
                 if (e.result === 'shield' && victim && (shooterKnown || victimMine)) {
-                    this.add({ kind: 'arc', x: victim.x, y: victim.y, r: victim.radius + 0.5, a0: victim.theta + Math.PI - deg(60), a1: victim.theta + Math.PI + deg(60), color: COL.shield, born: t, life: 14, width: 3 });
+                    this.add({ kind: 'arc', x: victim.x, y: victim.y, r: victim.radius + 0.5, a0: victim.theta + Math.PI - SHIELD_ARC, a1: victim.theta + Math.PI + SHIELD_ARC, color: COL.shield, born: t, life: 14, width: 3 });
                     this.add({ kind: 'text', x: victim.x, y: victim.y - 1.2, text: 'BLOCK', color: COL.shield, born: t, life: 24 });
                 }
                 else if (e.result === 'body' && victim && (shooterKnown || victimMine)) {
@@ -149,7 +227,7 @@ export class Renderer {
                 else if (e.result === 'ally' && shooterKnown) {
                     this.add({ kind: 'cross', x: e.x1, y: e.y1, color: COL.warn, born: t, life: 24 }); // friendly lane block
                 }
-                else if (e.result === 'miss' && shooterKnown && shooter.team === this.team && shooter.kind === 'main') {
+                else if (e.result === 'miss' && shooterKnown && this.view.follows(shooter.team) && shooter.kind === 'main') {
                     this.add({ kind: 'text', x: shooter.x, y: shooter.y - 1.4, text: 'out of range', color: '#7d8a99', born: t, life: 22 });
                 }
                 break;
@@ -184,7 +262,7 @@ export class Renderer {
             case 'kill': {
                 const v = A(e.victim);
                 // only mark deaths the player could witness (own units, or enemies currently visible)
-                if (v && (v.team === this.team || this.m.teams[this.team].teamVisible.has(v.id))) {
+                if (v && this.seen(v.id)) {
                     this.add({ kind: 'ring', x: v.x, y: v.y, r: 1.4, color: teamColor(v.team), born: t, life: 18, width: 2 });
                     this.burst(v.x, v.y, v.kind === 'main' ? 28 : 11, teamColor(v.team), null, Math.PI * 2, v.kind === 'main' ? 0.16 : 0.1, v.kind === 'main' ? 26 : 16);
                     if (v.kind === 'main')
@@ -204,7 +282,7 @@ export class Renderer {
             }
             case 'heal': {
                 const a = A(e.actor);
-                if (a && a.team === this.team && a.kind === 'main')
+                if (a && this.view.follows(a.team) && a.kind === 'main')
                     this.add({ kind: 'text', x: a.x, y: a.y - 1.2, text: `+${Math.round(e.amount)}`, color: COL.green, born: t, life: 26 });
                 break;
             }
@@ -234,15 +312,15 @@ export class Renderer {
             }
             case 'wave': {
                 const z = this.m.arena.zones[e.team];
-                if (e.team === this.team)
-                    this.add({ kind: 'zone', x0: z.x0, y0: z.y0, x1: z.x1, y1: z.y1, color: COL.green, born: t, life: 36 });
-                else if (e.spawned > 0 && this.m.teams[this.team].teamVisible.size > 0)
-                    this.add({ kind: 'zone', x0: z.x0, y0: z.y0, x1: z.x1, y1: z.y1, color: COL.red, born: t, life: 24 });
+                if (this.view.follows(e.team))
+                    this.add({ kind: 'zone', x0: z.x0, y0: z.y0, x1: z.x1, y1: z.y1, color: teamColor(e.team), born: t, life: 36 });
+                else if (e.spawned > 0 && this.view.followed.some((f) => this.m.teams[f].teamVisible.size > 0))
+                    this.add({ kind: 'zone', x0: z.x0, y0: z.y0, x1: z.x1, y1: z.y1, color: teamColor(e.team), born: t, life: 24 });
                 break;
             }
             case 'reloaded': {
                 const a = A(e.actor);
-                if (a && a.kind === 'main' && a.team === this.team) {
+                if (a && a.kind === 'main' && this.view.follows(a.team)) {
                     this.add({ kind: 'ring', x: a.x, y: a.y, r: 1.2, color: '#9be7ff', born: t, life: 16, width: 2, grow: 1.2 });
                     this.add({ kind: 'text', x: a.x, y: a.y - 1.6, text: 'RELOADED', color: '#9be7ff', born: t, life: 30 });
                 }
@@ -250,8 +328,8 @@ export class Renderer {
             }
             case 'spawn': {
                 const a = A(e.actor);
-                if (a && a.team === this.team)
-                    this.add({ kind: 'ring', x: a.x, y: a.y, r: 0.4, color: COL.green, born: t, life: 14, width: 1.5, grow: 1.0 });
+                if (a && this.view.follows(a.team))
+                    this.add({ kind: 'ring', x: a.x, y: a.y, r: 0.4, color: teamColor(a.team), born: t, life: 14, width: 1.5, grow: 1.0 });
                 break;
             }
             default:
@@ -263,35 +341,40 @@ export class Renderer {
         this.add({ kind: 'text', x, y, text, color, born: this.m.tick, life: 50 });
     }
     // ------------------------------------------------------------------ frame
-    draw(ctl, paused = false) {
+    draw(ctl, paused = false, dt = 0) {
         const c = this.ctx;
         const m = this.m;
         this.frameNo++;
         this.impact.beginFrame();
         this.shake.beginFrame();
-        const sh = this.shake.offset();
+        const sh = this.shake.offset(), unit = this.subject?.unit ?? null;
+        this.camera.update(dt, unit);
         c.setTransform(this.dpr, 0, 0, this.dpr, sh.x * this.dpr, sh.y * this.dpr);
         c.clearRect(0, 0, this.cssW, this.cssH);
         c.fillStyle = '#0b0e12';
         c.fillRect(0, 0, this.cssW, this.cssH);
+        this.aim(c, sh.x, sh.y);
+        this.lit = this.overlap?.paint(Math.ceil(this.cssW), Math.ceil(this.cssH), this.scale, this.ox, this.oy, m.arena.obstacles, [this.view.shown(0), this.view.shown(1)]) ?? null;
         this.drawFloor(c);
         this.drawZones(c);
         this.drawSupply(c);
         this.drawCover(c);
+        this.drawAura(c);
         this.drawStale(c);
         this.drawSelectionTargets(c, ctl);
         this.drawActors(c, ctl);
         this.drawEffects(c);
         if (this.fogEnabled)
             this.drawFog(c);
-        this.drawSelectionBox(c);
-        c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0); // screen-edge feedback does not shake
+        c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+        this.lightLayer.draw(c, this.lights.glows(m.tick), m.arena.obstacles, this.cssW, this.cssH, this.scale, this.ox, this.oy, this.lit, (l) => this.camera.turn(l)); // after the fog: a shot also lights the dark
+        this.drawSelectionBox(c); // from here on in pixels of the screen, which does not shake
+        this.drawPointer(c);
         this.drawVignettes(c);
         if (paused) {
             c.fillStyle = 'rgba(0,0,0,0.45)';
             c.fillRect(0, 0, this.cssW, this.cssH);
         }
-        void m;
     }
     drawFloor(c) {
         const a = this.m.arena;
@@ -331,10 +414,10 @@ export class Renderer {
         c.lineWidth = 1;
         c.setLineDash([3, 4]);
         c.beginPath();
-        c.arc(this.sx(p.x), this.sy(p.y), 1.2 * this.scale, 0, Math.PI * 2);
+        c.arc(this.sx(p.x), this.sy(p.y), SUPPLY.pickupRadius * this.scale, 0, Math.PI * 2);
         c.stroke();
         c.setLineDash([]);
-        if (this.m.pickup) {
+        if (this.view.pickup) {
             const pulse = 0.5 + 0.5 * Math.sin(this.m.tick / 8);
             c.fillStyle = `rgba(126,224,255,${0.35 + pulse * 0.4})`;
             c.beginPath();
@@ -346,7 +429,7 @@ export class Renderer {
             c.fillStyle = '#7ee0ff';
             c.font = 'bold 10px system-ui, sans-serif';
             c.textAlign = 'center';
-            c.fillText('+', this.sx(p.x), this.sy(p.y) + 3.5);
+            this.word(c, '+', this.sx(p.x), this.sy(p.y), 3.5);
         }
     }
     drawCover(c) {
@@ -358,37 +441,53 @@ export class Renderer {
             c.strokeRect(this.sx(o.x0), this.sy(o.y0), (o.x1 - o.x0) * this.scale, (o.y1 - o.y0) * this.scale);
         }
     }
-    /** Last-known markers: clearly marked, frozen, at most 3 s old; never tracks the real position (15.3). */
-    drawStale(c) {
-        const ts = this.m.teams[this.team];
-        for (const lk of ts.lastKnown.values()) {
-            if (ts.teamVisible.has(lk.id))
+    /** How far the Main's presence reaches: its own team's business, so only for a followed team. */
+    drawAura(c) {
+        for (const t of this.view.followed) {
+            const a = this.m.mainOf(t);
+            if (!a.alive)
                 continue;
-            const age = this.m.tick - lk.observedAt;
-            if (age > VISION.lastKnown)
-                continue;
-            const a = this.m.actors.get(lk.id);
-            if (!a || !a.alive)
-                continue;
-            const alpha = 1 - age / VISION.lastKnown;
-            c.globalAlpha = 0.25 + alpha * 0.6;
-            c.setLineDash([3, 3]);
-            c.strokeStyle = COL.red;
-            c.lineWidth = 1.5;
-            this.shapePath(c, 1, this.sx(lk.x), this.sy(lk.y), Math.max(5, (a.kind === 'main' ? 0.7 : 0.45) * this.scale));
-            c.stroke();
-            c.setLineDash([]);
-            c.fillStyle = COL.red;
-            c.font = 'bold 10px system-ui, sans-serif';
-            c.textAlign = 'center';
-            c.fillText('?', this.sx(lk.x), this.sy(lk.y) + 3.5);
-            c.globalAlpha = 1;
+            auraRings(this.m.rules).forEach((r, i) => {
+                c.strokeStyle = t === 0 ? `rgba(61,220,132,${0.28 - i * 0.12})` : `rgba(255,93,93,${0.28 - i * 0.12})`;
+                c.lineWidth = 1;
+                c.beginPath();
+                c.arc(this.sx(a.x), this.sy(a.y), r.radius * this.scale, 0, Math.PI * 2);
+                c.stroke();
+            });
         }
     }
+    /** Last-known markers: clearly marked, frozen, at most 3 s old; never tracks the real position (15.3). */
+    drawStale(c) {
+        for (const f of this.view.followed)
+            for (const lk of this.m.teams[f].lastKnown.values()) {
+                if (this.seen(lk.id))
+                    continue;
+                const age = this.m.tick - lk.observedAt;
+                if (age > VISION.lastKnown)
+                    continue;
+                const a = this.m.actors.get(lk.id);
+                if (!a || !a.alive)
+                    continue;
+                const alpha = 1 - age / VISION.lastKnown;
+                c.globalAlpha = 0.25 + alpha * 0.6;
+                c.setLineDash([3, 3]);
+                c.strokeStyle = teamColor(a.team);
+                c.lineWidth = 1.5;
+                this.shapePath(c, a.team, this.sx(lk.x), this.sy(lk.y), Math.max(5, (a.kind === 'main' ? 0.7 : 0.45) * this.scale));
+                c.stroke();
+                c.setLineDash([]);
+                c.fillStyle = teamColor(a.team);
+                c.font = 'bold 10px system-ui, sans-serif';
+                c.textAlign = 'center';
+                this.word(c, '?', this.sx(lk.x), this.sy(lk.y), 3.5);
+                c.globalAlpha = 1;
+            }
+    }
     drawSelectionTargets(c, ctl) {
-        if (!ctl || !ctl.selectedSquad)
+        const own = this.view.player;
+        if (!ctl || !ctl.selectedSquad || own === null)
             return;
-        const sq = this.m.teams[this.team].squads[ctl.selectedSquad - 1];
+        const sq = this.m.teams[own].squads[ctl.selectedSquad - 1];
         const mv = sq.move;
         if (mv.kind === 'Move') {
             c.strokeStyle = 'rgba(61,220,132,0.8)';
@@ -401,7 +500,7 @@ export class Renderer {
             c.fillStyle = '#3ddc84';
             c.font = 'bold 11px system-ui, sans-serif';
             c.textAlign = 'center';
-            c.fillText(String(sq.slot), this.sx(mv.x), this.sy(mv.y) + 4);
+            this.word(c, String(sq.slot), this.sx(mv.x), this.sy(mv.y), 4);
         }
         if (sq.rally) {
             c.strokeStyle = 'rgba(255,224,102,0.8)';
@@ -416,7 +515,7 @@ export class Renderer {
         }
         if (sq.target.kind === 'unit') {
             const t = this.m.actors.get(sq.target.id);
-            if (t && t.alive && this.m.teams[this.team].teamVisible.has(t.id)) {
+            if (t && t.alive && this.m.teams[own].teamVisible.has(t.id)) {
                 c.strokeStyle = '#ffe066';
                 c.lineWidth = 2;
                 c.beginPath();
@@ -439,7 +538,10 @@ export class Renderer {
     }
     /** Red screen edges: a quick pulse when the player's Main is hurt and a heartbeat below 20 / 10 HP. */
     drawVignettes(c) {
-        const main = this.m.mainOf(this.team);
+        const own = this.view.single;
+        if (own === null)
+            return; // both teams followed: nobody's Main is "yours"
+        const main = this.m.mainOf(own);
         const alpha = Math.max(this.shake.hurtPulse() * 0.35, main.alive ? lowHpVignette(main.hp, this.frameNo) : 0);
         if (alpha <= 0.005)
             return;
@@ -456,12 +558,11 @@ export class Renderer {
         c.globalAlpha = 1;
     }
     drawActors(c, ctl) {
-        const ts = this.m.teams[this.team];
         const list = [];
         for (const a of this.m.live) {
             if (!a.alive)
                 continue;
-            if (a.team !== this.team && !ts.teamVisible.has(a.id))
+            if (!this.seen(a.id))
                 continue; // hidden enemies are never rendered
             list.push(a);
         }
@@ -478,7 +579,7 @@ export class Renderer {
                 c.globalAlpha = 0.35 + 0.65 * (a.shield / a.shieldMax);
                 c.lineWidth = isMain ? 3 : 2;
                 c.beginPath();
-                c.arc(x, y, r + 3, a.theta + Math.PI - deg(60), a.theta + Math.PI + deg(60));
+                c.arc(x, y, r + 3, a.theta + Math.PI - SHIELD_ARC, a.theta + Math.PI + SHIELD_ARC);
                 c.stroke();
                 c.globalAlpha = 1;
             }
@@ -517,12 +618,12 @@ export class Renderer {
                 c.stroke();
             }
             // squad glyph + selection rings for own units
-            if (a.team === this.team && a.kind === 'soldier') {
+            if (this.view.follows(a.team) && a.kind === 'soldier') {
                 if (a.squadSlot) {
-                    c.fillStyle = a.squadSlot === selSquad ? '#ffffff' : COL.green;
+                    c.fillStyle = a.squadSlot === selSquad ? '#ffffff' : teamColor(a.team);
                     c.font = `bold ${a.squadSlot === selSquad ? 11 : 9}px system-ui, sans-serif`;
                     c.textAlign = 'center';
-                    c.fillText(String(a.squadSlot), x, y + r + 10);
+                    this.word(c, String(a.squadSlot), x, y, r + 10);
                 }
                 const squadSel = a.squadSlot !== 0 && a.squadSlot === selSquad;
                 const unitSel = ctl?.selection.has(a.id);
@@ -534,30 +635,32 @@ export class Renderer {
                     c.arc(x, y, r + 5, 0, Math.PI * 2);
                     c.stroke();
                     c.setLineDash([]);
-                    if (squadSel && a.id === this.m.teams[this.team].squads[selSquad - 1].leader) {
+                    if (squadSel && a.id === this.m.teams[a.team].squads[selSquad - 1].leader) {
                         c.fillStyle = '#ffe066';
-                        c.fillRect(x - 2, y - r - 9, 4, 4); // leader marker
+                        this.upright(c, x, y, () => c.fillRect(-2, -r - 9, 4, 4)); // leader marker
                     }
                 }
             }
             // health bar: own units always; enemies only while visible (exact HP only while currently visible)
             const bw = isMain ? 34 : 18;
-            const bx = x - bw / 2, by = y - r - (isMain ? 14 : 9);
-            c.fillStyle = 'rgba(0,0,0,0.6)';
-            c.fillRect(bx - 1, by - 1, bw + 2, 5);
-            const f = Math.max(0, a.hp / a.hpMax);
-            c.fillStyle = f > 0.5 ? '#4ade80' : f > 0.25 ? '#facc15' : '#f87171';
-            c.fillRect(bx, by, bw * f, 3);
-            if (a.shield > 0) {
-                c.fillStyle = COL.shield;
-                c.fillRect(bx, by + 3, bw * (a.shield / a.shieldMax), 1.5);
-            }
-            if (isMain) {
-                c.fillStyle = COL.text;
-                c.font = 'bold 10px system-ui, sans-serif';
-                c.textAlign = 'center';
-                c.fillText(a.team === this.team ? 'YOU' : 'ENEMY MAIN', x, y + r + 14);
-            }
+            const bx = -bw / 2, by = -r - (isMain ? 14 : 9);
+            this.upright(c, x, y, () => {
+                c.fillStyle = 'rgba(0,0,0,0.6)';
+                c.fillRect(bx - 1, by - 1, bw + 2, 5);
+                const f = Math.max(0, a.hp / a.hpMax);
+                c.fillStyle = f > 0.5 ? '#4ade80' : f > 0.25 ? '#facc15' : '#f87171';
+                c.fillRect(bx, by, bw * f, 3);
+                if (a.shield > 0) {
+                    c.fillStyle = COL.shield;
+                    c.fillRect(bx, by + 3, bw * (a.shield / a.shieldMax), 1.5);
+                }
+                if (isMain) {
+                    c.fillStyle = COL.text;
+                    c.font = 'bold 10px system-ui, sans-serif';
+                    c.textAlign = 'center';
+                    c.fillText(this.view.mainLabel(a.team), 0, r + 14);
+                }
+            });
         }
     }
     drawEffects(c) {
@@ -597,7 +700,7 @@ export class Renderer {
                     c.fillStyle = f.color;
                     c.font = 'bold 11px system-ui, sans-serif';
                     c.textAlign = 'center';
-                    c.fillText(f.text, this.sx(f.x), this.sy(f.y) - k * 18);
+                    this.word(c, f.text, this.sx(f.x), this.sy(f.y), -k * 18);
                     break;
                 case 'cross': {
                     const x = this.sx(f.x), y = this.sy(f.y);
@@ -646,7 +749,7 @@ export class Renderer {
             c.globalAlpha = 1;
         }
     }
-    /** Dark overlay with the team's real field of view cut out (range 24 m, 220°, blocked by cover). */
+    /** Dark overlay with the followed team's (or both teams') real field of view cut out (range 24 m, 220°, blocked by cover). */
     drawFog(c) {
         if (!this.fog || !this.fogCtx)
             return;
@@ -654,36 +757,50 @@ export class Renderer {
         f.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
         f.globalCompositeOperation = 'source-over';
         f.clearRect(0, 0, this.cssW, this.cssH);
-        f.fillStyle = 'rgba(4,6,9,0.5)';
+        this.aim(f);
+        f.fillStyle = this.view.shared ? 'rgba(4,6,9,0.72)' : 'rgba(4,6,9,0.5)';
         f.fillRect(this.sx(0), this.sy(0), this.m.arena.width * this.scale, this.m.arena.height * this.scale);
         f.globalCompositeOperation = 'destination-out';
         f.fillStyle = 'rgba(0,0,0,1)';
         const obs = this.m.arena.obstacles;
         const rays = 40;
-        for (const a of this.m.live) {
-            if (!a.alive || a.team !== this.team)
-                continue;
-            f.beginPath();
-            f.moveTo(this.sx(a.x), this.sy(a.y));
-            const half = VISION.fov / 2;
-            for (let i = 0; i <= rays; i++) {
-                const ang = a.theta - half + (VISION.fov * i) / rays;
-                const dx = Math.cos(ang), dy = Math.sin(ang);
-                const t = nearestObstacle(obs, a.x, a.y, dx, dy, VISION.range);
-                const d = t === null ? VISION.range : Math.min(t, VISION.range);
-                f.lineTo(this.sx(a.x + dx * d), this.sy(a.y + dy * d));
+        if (this.lit)
+            f.drawImage(this.lit, 0, 0, Math.ceil(this.cssW), Math.ceil(this.cssH));
+        else
+            for (const a of this.m.live) {
+                if (!a.alive || !this.view.follows(a.team))
+                    continue;
+                f.beginPath();
+                f.moveTo(this.sx(a.x), this.sy(a.y));
+                const half = VISION.fov / 2;
+                for (let i = 0; i <= rays; i++) {
+                    const ang = a.theta - half + (VISION.fov * i) / rays;
+                    const dx = Math.cos(ang), dy = Math.sin(ang);
+                    const t = nearestObstacle(obs, a.x, a.y, dx, dy, VISION.range);
+                    const d = t === null ? VISION.range : Math.min(t, VISION.range);
+                    f.lineTo(this.sx(a.x + dx * d), this.sy(a.y + dy * d));
+                }
+                f.closePath();
+                f.fill();
+                // close-range awareness disc so units never sit in the dark
+                f.beginPath();
+                f.arc(this.sx(a.x), this.sy(a.y), 1.5 * this.scale, 0, Math.PI * 2);
+                f.fill();
             }
-            f.closePath();
-            f.fill();
-            // close-range awareness disc so units never sit in the dark
-            f.beginPath();
-            f.arc(this.sx(a.x), this.sy(a.y), 1.5 * this.scale, 0, Math.PI * 2);
-            f.fill();
-        }
         f.globalCompositeOperation = 'source-over';
         c.setTransform(1, 0, 0, 1, 0, 0);
         c.drawImage(this.fog, 0, 0);
         c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    }
+    /** While a soldier is followed: where the Main is, when it is not in the picture. */
+    drawPointer(c) {
+        const s = this.subject;
+        if (!s?.soldier)
+            return;
+        const p = this.camera.toScreen(s.main.x, s.main.y);
+        if (p.x > 14 && p.y > 14 && p.x < this.cssW - 14 && p.y < this.cssH - 14)
+            return;
+        drawPointer(c, edgePoint(this.cssW, this.cssH, p.x - this.cssW / 2, p.y - this.cssH / 2, { x: 40, top: 46, bottom: 36 }), teamColor(s.main.team), 'MAIN', s.main.hp / s.main.hpMax);
     }
     drawSelectionBox(c) {
         if (!this.dragRect)
@@ -693,12 +810,10 @@ export class Renderer {
         c.fillStyle = 'rgba(255,224,102,0.10)';
         c.lineWidth = 1;
         c.setLineDash([4, 3]);
-        const x = this.sx(Math.min(r.x0, r.x1)), y = this.sy(Math.min(r.y0, r.y1));
-        const w = Math.abs(r.x1 - r.x0) * this.scale, h = Math.abs(r.y1 - r.y0) * this.scale;
+        const x = Math.min(r.x0, r.x1), y = Math.min(r.y0, r.y1), w = Math.abs(r.x1 - r.x0), h = Math.abs(r.y1 - r.y0);
         c.fillRect(x, y, w, h);
         c.strokeRect(x, y, w, h);
         c.setLineDash([]);
     }
 }
-export const RENDER_CONSTANTS = { rifleRange: RIFLE.range, squadMax: SQUAD.maxMembers, sec: ticksToSec };
 //# sourceMappingURL=renderer.js.map

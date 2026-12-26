@@ -1,0 +1,44 @@
+{
+ "params": {
+  "go_n": 26,
+  "stop_n": 12,
+  "spacing": 6,
+  "guard": 0,
+  "fetch_hp": 0.9,
+  "fetch_n": 40,
+  "fetch_min": 40
+ },
+ "promoted": true,
+ "evidence": {
+  "note": "fetch_* were added at the user's request, not by the promotion rule: no measurable change in strength, rules version 3",
+  "againstThePlanBefore": {
+   "matches": 48,
+   "score": 0.562,
+   "interval95": [
+    0.458,
+    0.677
+   ],
+   "seeds": "83000-83023, all maps"
+  },
+  "againstScripted": {
+   "matches": 36,
+   "score": 0.833,
+   "interval95": [
+    0.722,
+    0.944
+   ],
+   "seeds": "82000-82017, all maps"
+  },
+  "withoutFetch": {
+   "against": "scripted",
+   "matches": 104,
+   "score": 0.971,
+   "interval95": [
+    0.933,
+    1.0
+   ],
+   "seeds": "52000-52051, all maps",
+   "seeAlso": "docs/LEARNING_EVALUATION.md"
+  }
+ }
+}

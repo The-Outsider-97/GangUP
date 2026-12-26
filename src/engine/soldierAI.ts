@@ -1,4 +1,4 @@
-import { HARASS, LOCAL_AI, RIFLE, SQUAD, SWORD } from './constants.js';
+import { HARASS, LOCAL_AI, RIFLE, SQUAD, SUPPLY, SWORD } from './constants.js';
 import { bodyguardPosition, fallbackPoint, memberSlot, squadOf } from './squads.js';
 import { aimTolerance, enemiesOf, faceAngle, laneState, steer, stopMotion } from './locomotion.js';
 import { angleDiff, clamp } from './geom.js';
@@ -177,7 +177,7 @@ export function thinkSoldier(m: Match, s: Actor): void {
   const enemies = enemiesOf(m, s);
   const role = roleOf(m, s, sq, main);
   const noAmmo = s.mag === 0 && s.reserve === 0;
-  const refillReady = m.tick - ai.lastRefillTick >= 1200;
+  const refillReady = m.tick - ai.lastRefillTick >= SUPPLY.soldierRefillCooldown;
 
   // ----- equipment (parallel to movement): reload without changing the movement obligation
   if (s.mode === 'rifle' && s.reloadEnd < 0) {

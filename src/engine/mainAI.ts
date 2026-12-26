@@ -21,6 +21,8 @@ export function thinkMain(m: Match, a: Actor): void {
   const ts = m.teams[a.team];
   let goal = ts.mainGoal;
   if (m.tick > goal.expiresAt) goal = ts.mainGoal = defaultMainGoal(m, a.team);
+  // running away or for the supply it sprints, as a player would
+  a.sprint = m.rules >= 2 && (goal.kind === 'Retreat' || goal.kind === 'Resupply') && dist(a, goal) > 3;
   a.wantFire = a.wantSwipe = a.wantThrust = a.wantReload = a.wantSwitch = false;
 
   const visible: Actor[] = [];

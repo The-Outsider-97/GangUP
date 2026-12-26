@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CUES, CUE_IDS, MUSIC_CUE, cueOfFile, type CueId } from '../src/client/audio/cues.js';
 import { GameAudio } from '../src/client/audio/gameAudio.js';
+import { MatchView } from '../src/client/view.js';
 import { AudioManager, NullBackend, type AudioBackend, type PlayParams, type Voice } from '../src/client/audio/manager.js';
 import { fresh, put, stepN } from './helpers.js';
 
@@ -152,7 +153,7 @@ test('manager: music waits for the unlock, crossfades between tracks and stops o
 async function match(seed = 90) {
   const { be, audio } = await ready();
   const m = fresh(seed, 0);
-  const ga = new GameAudio(m, 0, audio);
+  const ga = new GameAudio(m, new MatchView(m, 0), audio);
   const heard = () => be.cues();
   const reset = () => { be.plays.length = 0; be.clock += 5000; };
   return { m, ga, be, audio, heard, reset };

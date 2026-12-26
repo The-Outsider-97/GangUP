@@ -50,17 +50,22 @@ function placeSoldiers(m, team, count) {
     }
     return placed;
 }
+/** What a wave would bring now: base by the Main's health, +1 for the own streak, -1 for the enemy's, at least 1, and no more than there is room for. The wave itself, the screens and
+ *  the phones all use this. A phone is not told of the enemy's streak, so it asks with `enemyStreak` false. */
+export function waveSum(m, team, enemyStreak = true) {
+    const main = m.mainOf(team);
+    const base = main.alive ? waveBase((100 * main.hp) / main.hpMax) : 0;
+    const bonus = streakActive(m, team) ? 1 : 0;
+    const penalty = enemyStreak && streakActive(m, (1 - team)) ? 1 : 0;
+    return { base, bonus, penalty, adjusted: base > 0 ? Math.max(1, base + bonus - penalty) : 0, room: Math.max(0, MAX_SOLDIERS - livingSoldiers(m, team)) };
+}
+/** Kills that count towards a streak at this moment. */
+export const streakKills = (m, team) => m.teams[team].streak.kills.filter((k) => m.tick - k <= STREAK.window);
 /** Scheduled reinforcement wave for both teams: B, +1 own streak, -1 enemy streak, floor 1, cap 50-N. (GDD 8.2, 9.3) */
 export function processWave(m) {
     for (const team of [0, 1]) {
         const ts = m.teams[team];
-        const main = m.actors.get(ts.mainId);
-        const base = main.alive ? waveBase((100 * main.hp) / main.hpMax) : 0;
-        const bonus = streakActive(m, team) ? 1 : 0;
-        const penalty = streakActive(m, (1 - team)) ? 1 : 0;
-        const adjusted = base > 0 ? Math.max(1, base + bonus - penalty) : 0;
-        const n = livingSoldiers(m, team);
-        const room = Math.max(0, MAX_SOLDIERS - n);
+        const { base, bonus, penalty, adjusted, room } = waveSum(m, team);
         const want = Math.min(adjusted, room);
         const spawned = want > 0 ? placeSoldiers(m, team, want) : 0;
         const note = base === 0 ? 'Main below 10%: no reinforcements' : spawned < adjusted ? (room < adjusted ? 'capacity cap' : 'spawn area blocked') : 'full wave';
@@ -84,8 +89,8 @@ export function processSupply(m, spawnNow) {
             const a = m.actors.get(t.mainId);
             if (!a.alive)
                 continue;
-            const total = a.mag + a.reserve;
-            if (total >= RIFLE.main.carry)
+            const more = m.rules >= 2 && (a.hp < a.hpMax || a.shield < a.shieldMax || livingSoldiers(m, t.id) < MAX_SOLDIERS);
+            if (a.mag + a.reserve >= RIFLE.main.carry && !more)
                 continue; // nothing to gain; the pickup is not wasted
             const d = Math.hypot(a.x - m.pickup.x, a.y - m.pickup.y);
             if (d <= SUPPLY.pickupRadius + a.radius && d < bd) {
@@ -97,7 +102,16 @@ export function processSupply(m, spawnNow) {
             const gain = Math.min(SUPPLY.mainRestore, RIFLE.main.carry - (best.mag + best.reserve));
             best.reserve += gain;
             m.pickup = null;
-            m.emit('pickupTaken', { actor: best.id, team: best.team, gain });
+            if (m.rules < 2)
+                m.emit('pickupTaken', { actor: best.id, team: best.team, gain });
+            else {
+                const [few, many] = SUPPLY.soldiers, [least, most] = SUPPLY.restore;
+                const wanted = Math.min(many, few + Math.floor(m.rngSupply.next() * (many - few + 1))), percent = Math.round(m.rngSupply.range(least, most) * 100);
+                best.hp = Math.min(best.hpMax, best.hp + (best.hpMax * percent) / 100);
+                best.shield = Math.min(best.shieldMax, best.shield + (best.shieldMax * percent) / 100);
+                const soldiers = placeSoldiers(m, best.team, Math.min(wanted, Math.max(0, MAX_SOLDIERS - livingSoldiers(m, best.team))));
+                m.emit('pickupTaken', { actor: best.id, team: best.team, gain, soldiers, percent });
+            }
         }
     }
     // soldiers refill six reserve rounds at their own reinforcement zone, once per soldier per 20 s
@@ -139,8 +153,7 @@ export function registerStreakKill(m, killer) {
     if (st.active || (st.cooldownUntil >= 0 && m.tick < st.cooldownUntil))
         return; // no banking during lockout
     st.kills.push(m.tick);
-    while (st.kills.length && m.tick - st.kills[0] > STREAK.window)
-        st.kills.shift();
+    st.kills = streakKills(m, killer.team);
     if (st.kills.length >= STREAK.kills) {
         st.active = true;
         st.activatedAt = m.tick;

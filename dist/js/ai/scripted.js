@@ -9,10 +9,12 @@ const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
  *   P2 Organise          — group unassigned soldiers into squads 1 (Press), 2 (Harass), 3 (Defend).
  *   P3 Fix and Press     — if the enemy is visible: squad 1 presses the best visible target, squad 2 harasses a flank.
  *   P4 Investigate       — if only stale last-known records exist: send squad 1 to the frozen position (never auto-track).
- *   P5 Contest Supply    — otherwise squad 2 contests the supply point, Main resupplies when low on ammunition.
+ *   P5 Contest Supply    — otherwise squad 2 contests the supply point, Main fetches the crate when low on ammunition, hurt or short of soldiers.
  *   P6 Advance           — otherwise squad 1 advances to the centre lane.
  *   Low-ammo squads Disengage to their reinforcement zone to refill.
  */
+/** When the scripted Main also fetches the crate for what it gives besides ammunition: health below this share, or fewer soldiers than this. Chosen with src/tools/crate-experiment.ts. */
+export const FETCH = { health: 0.7, soldiers: 15 };
 export function scriptedPolicy(obs) {
     const out = [];
     const base = { generation: obs.generation, issuedAt: obs.tick, expiresAt: obs.tick + 300 };
@@ -142,7 +144,7 @@ export function scriptedPolicy(obs) {
     else if (focus && d2(focus, me) <= 16 && (focus.kind !== 'main' || duelOk)) {
         goal('Engage', { x: focus.x, y: focus.y }, focus.id);
     }
-    else if (obs.resources.pickup && me.ammo < 25 && d2(obs.resources.pickup, me) < 40) {
+    else if (obs.resources.pickup && (me.ammo < 25 || (obs.resources.crate && (hpFrac < FETCH.health || ownN < FETCH.soldiers))) && d2(obs.resources.pickup, me) < 40) {
         goal('Resupply', obs.resources.pickup);
     }
     else {

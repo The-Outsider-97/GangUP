@@ -1,4 +1,4 @@
-import { MAIN, SOLDIER } from './constants.js';
+import { MAIN, SOLDIER, VISION } from './constants.js';
 import { angleDiff, clamp, nearestObstacle, rayCircle } from './geom.js';
 export const navClass = (a) => (a.kind === 'main' ? 'large' : 'small');
 export function turnRateOf(a) {
@@ -67,7 +67,7 @@ export function laneState(m, s, t) {
     const dT = Math.max(0, Math.hypot(t.x - ox, t.y - oy));
     const reach = Math.max(0, dT - t.radius);
     const tObs = nearestObstacle(m.arena.obstacles, ox, oy, dx, dy, dT);
-    if (tObs !== null && tObs < reach + 0.001)
+    if (tObs !== null && tObs < reach + VISION.tieEpsilon)
         return 'cover';
     for (const o of m.live) {
         if (o === s || o === t || !o.alive || o.team !== s.team)

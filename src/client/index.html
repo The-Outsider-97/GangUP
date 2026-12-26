@@ -14,6 +14,7 @@
       <div class="label">Main</div>
       <div class="bar"><i id="b-hp"></i><span id="t-hp"></span></div>
       <div class="bar shield"><i id="b-sh"></i><span id="t-sh"></span></div>
+      <div class="bar sprint"><i id="b-sprint"></i><span id="t-sprint"></span></div>
       <div class="tags"><span id="tag-bonus" class="tag gold hidden">+5 streak shield</span><span id="tag-dead" class="tag red hidden">DEFEATED</span></div>
     </section>
     <section class="cell" id="c-weapon" aria-label="Weapon">
@@ -40,16 +41,43 @@
       <div class="small" id="t-streak"></div>
       <div class="small" id="t-estreak"></div>
     </section>
+    <section class="cell wide" id="c-duel" aria-label="Both teams">
+      <table class="duel"><thead><tr><th></th><th>Main</th><th>Shield</th><th>Soldiers</th><th>Next wave</th><th>Streak</th><th>Controlled by</th></tr></thead><tbody id="t-duel"></tbody></table>
+    </section>
+    <section class="cell wide" id="c-shared" aria-label="Shared screen">
+      <div class="big" id="t-versus"></div>
+      <div class="small">Shared sight: only what both teams see at this moment</div>
+    </section>
     <section class="cell" id="c-time" aria-label="Match">
       <div class="label" id="t-phase"></div>
       <div class="big" id="t-time"></div>
       <div class="small" id="t-enemy"></div>
       <div class="small" id="t-slai"></div>
+      <div id="follow" class="follow hidden" role="group" aria-label="Follow">
+        <button type="button" data-follow="p1" data-nosound title="Show only what P1 (Green) sees">P1</button>
+        <button type="button" data-follow="p2" data-nosound title="Show only what P2 (Red) sees">P2</button>
+        <button type="button" data-follow="both" data-nosound title="Show what the two teams see together">Both</button>
+      </div>
     </section>
   </header>
 
   <main id="stagewrap">
+    <canvas id="stage3d" class="hidden" aria-hidden="true"></canvas>
     <canvas id="stage" tabindex="0"></canvas>
+    <div id="viewbar" role="group" aria-label="View">
+      <button type="button" id="v-mode" data-nosound title="Switch between 2D and 3D (T)">3D <kbd>T</kbd></button>
+      <button type="button" class="hidden" data-camera="global" data-nosound>Arena</button>
+      <button type="button" class="hidden" data-camera="follow" data-nosound>Follow + turn</button>
+      <button type="button" class="hidden" data-camera="fixed" data-nosound>Follow</button>
+      <button type="button" id="v-person" class="hidden" data-camera="first" data-nosound>First person</button>
+      <button type="button" id="v-main" class="hidden" data-nosound title="Follow the other Main">P1 Main</button>
+      <span id="v-soldier" class="hidden" role="group" aria-label="Follow a soldier">
+        <button type="button" id="v-prev" data-nosound aria-label="Previous soldier" title="Previous soldier (Shift + N)">◀</button>
+        <span id="v-place"></span>
+        <button type="button" id="v-next" data-nosound title="Follow the selected soldier, or the next one (N)"></button>
+        <button type="button" id="v-home" data-nosound title="Back to your Main (J)">Back to Main <kbd>J</kbd></button>
+      </span>
+    </div>
     <div id="laststand" class="hidden" role="alert"></div>
     <div id="mode-hint" class="hidden"></div>
     <div id="toasts" aria-live="polite"></div>
@@ -62,28 +90,59 @@
   <div class="panel">
     <h1>GANG<span>UP</span></h1>
     <p class="sub">Two Mains. Up to fifty soldiers each. Green (you) vs Red (SLAI).</p>
-    <div class="form">
-      <label>Opponent
+    <div class="form" id="m-form">
+      <label id="m-mode-row">Mode
         <select id="m-mode">
-          <option value="slai">SLAI (Python service)</option>
-          <option value="baseline">Scripted baseline (built-in)</option>
-          <option value="spectate">Spectate: baseline vs SLAI</option>
+          <option value="slai">Player v SLAI</option>
+          <option value="baseline">Player v NPC (scripted, built in)</option>
+          <option value="spectate">NPC v SLAI (watch)</option>
+          <option value="selfplay">SLAI v SLAI (watch)</option>
         </select>
       </label>
-      <label>Difficulty
+      <label id="m-follow-row" class="hidden">Follow
+        <select id="m-follow">
+          <option value="p1">P1 (Green): only what Green sees</option>
+          <option value="p2">P2 (Red): only what Red sees</option>
+          <option value="both" selected>Both: what the two teams see together</option>
+        </select>
+      </label>
+      <label id="m-view-row">View
+        <select id="m-view">
+          <option value="2d" selected>2D: flat, from above</option>
+          <option value="3d">3D: in the dark, by the light of the units</option>
+        </select>
+      </label>
+      <label id="m-quality-row" class="hidden">3D quality
+        <select id="m-quality">
+          <option value="low">Low: for a slow or built-in graphics card</option>
+          <option value="medium" selected>Medium</option>
+          <option value="high">High: finest shadows, full resolution</option>
+        </select>
+      </label>
+      <label>Map
+        <select id="m-map"><option value="random">Random: a different map for each seed</option></select>
+      </label>
+      <label id="m-diff-row">Difficulty
         <select id="m-diff">
           <option value="easy">Easy: slower planning, 1.1 s reaction</option>
           <option value="normal" selected>Normal: 1 Hz, 0.4 s reaction</option>
           <option value="hard">Hard: 2 Hz, 0.15 s reaction</option>
         </select>
       </label>
-      <label>SLAI service
+      <label id="m-url-row">SLAI service
         <input id="m-url" type="text" spellcheck="false">
       </label>
       <label>Seed
         <input id="m-seed" type="number" min="0" step="1">
       </label>
-      <label class="check"><input id="m-fog" type="checkbox" checked> Show field-of-view shading</label>
+      <label>Shot lighting
+        <select id="m-light">
+          <option value="full" selected>Full: light travels with the shot</option>
+          <option value="reduced">Reduced: muzzle and impact only</option>
+          <option value="off">Off</option>
+        </select>
+      </label>
+      <label class="check" id="m-fog-row"><input id="m-fog" type="checkbox" checked> Show field-of-view shading</label>
     </div>
     <div id="slai-status" class="status">Checking SLAI service…</div>
     <details class="audio">
@@ -95,7 +154,7 @@
         <label class="check"><input type="checkbox" data-audio="mute"> Mute (M)</label>
       </div>
     </details>
-    <button id="m-start" class="primary" data-nosound>Start match</button>
+    <div class="row" id="m-buttons"><button id="m-start" class="primary" data-nosound>Start match</button><button id="m-phones" type="button">Play with phones</button></div>
     <details>
       <summary>Controls</summary>
       <table class="keys" id="keys-menu"></table>
@@ -104,12 +163,51 @@
   </div>
 </div>
 
+<div id="lobby" class="screen hidden">
+  <div class="panel wide">
+    <h2>Play with phones</h2>
+    <p class="sub">This computer is the big screen. Players use the browser of their own phone on the same Wi-Fi: no app, no account.</p>
+    <div class="join">
+      <canvas id="l-qr" width="232" height="232" role="img" aria-label="QR code of the address"></canvas>
+      <div>
+        <div class="label">1. Open on the phone</div>
+        <div id="l-url" class="url"></div>
+        <div class="label">2. Enter this code</div>
+        <div id="l-code" class="code" aria-live="polite"></div>
+        <div class="small"><span id="l-left"></span> <button id="l-new" type="button">New code</button></div>
+        <label>Network address <select id="l-address"></select></label>
+        <div class="small" id="l-visitors"></div>
+      </div>
+    </div>
+    <div class="label">Players</div>
+    <div class="big" id="l-mode"></div>
+    <div id="l-seats"></div>
+    <div class="form only-pvp">
+      <label>The big screen shows
+        <select id="l-view"><option value="all">Everything: the whole arena and all units, without fog</option><option value="shared">Shared sight: only what both teams see at that moment</option></select>
+      </label>
+      
+      <label>Picture
+        <select id="l-look"><option value="3d">3D</option><option value="2d">2D</option></select>
+      </label>
+    </div>
+    <div id="l-form"></div>
+    <div class="foot"><div id="l-problem" class="status bad" role="alert"></div>
+    <p id="l-hint" class="sub" role="status"></p>
+    <div class="row"><button id="l-start" class="primary" disabled data-nosound>Start</button><button id="l-swap" type="button" class="only-pvp">Swap sides</button><button id="l-close" type="button">Close and back to the menu</button></div></div>
+  </div>
+</div>
+
 <div id="pause" class="screen hidden">
   <div class="panel small">
-    <h2>Paused</h2>
+    <h2 id="p-title">Paused</h2>
+    <p id="p-why" class="sub hidden" role="status"></p>
     <button id="p-resume" class="primary" data-nosound>Resume <kbd>Space</kbd></button>
     <button id="p-surrender" data-nosound>Surrender</button>
+    <button id="p-free" class="hidden" data-nosound>Give the seat to a new phone</button>
+    <button id="p-end" class="hidden" data-nosound>End match</button>
     <button id="p-quit" data-nosound>Quit to menu</button>
+    <div id="p-seats"></div>
     <details class="audio">
       <summary>Sound</summary>
       <div class="audio-grid">
@@ -119,7 +217,7 @@
         <label class="check"><input type="checkbox" data-audio="mute"> Mute (M)</label>
       </div>
     </details>
-    <details open>
+    <details open id="p-keys">
       <summary>Controls</summary>
       <table class="keys" id="keys-pause"></table>
     </details>
@@ -131,8 +229,10 @@
     <h2 id="r-title"></h2>
     <p id="r-reason" class="sub"></p>
     <table class="stats" id="r-stats"></table>
+    <p id="r-wait" class="sub hidden" role="status"></p>
     <div class="row">
       <button id="r-again" class="primary">Rematch (same seed)</button>
+      <button id="r-lobby" class="hidden">Back to the lobby</button>
       <button id="r-new">New match</button>
       <button id="r-replay">Download replay</button>
     </div>

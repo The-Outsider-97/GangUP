@@ -1,8 +1,8 @@
-import { LAST_STAND, MAIN, STREAK, SQUAD, SUPPLY, SWORD, WAVE, ticksToSec } from '../engine/constants.js';
-import { streakActive, waveBase, livingSoldiers } from '../engine/economy.js';
+import { LAST_STAND, PHASES, SPRINT, STREAK, SUPPLY, SWORD, WAVE, ticksToSec } from '../engine/constants.js';
+import { streakActive, streakKills, waveSum, livingSoldiers } from '../engine/economy.js';
 import { livingMembers } from '../engine/squads.js';
-function phaseOf(t) {
-    return t < 120 ? 'Early' : t < 300 ? 'Middle' : 'Late';
+export function phaseOf(tick) {
+    return tick < PHASES.earlyEnd ? 'Early' : tick < PHASES.middleEnd ? 'Middle' : 'Late';
 }
 function describeTarget(m, team, kind, id) {
     if (kind === 'none')
@@ -27,9 +27,9 @@ export function buildHudModel(m, team) {
     const t = ticksToSec(tick);
     const shieldBonus = streakActive(m, team) ? STREAK.shieldBonus : 0;
     const nextWave = ticksToSec(WAVE.interval - (tick % WAVE.interval));
-    const curBase = main.alive ? waveBase((100 * main.hp) / main.hpMax) : 0;
+    const wave = waveSum(m, team), own = waveSum(m, team, false);
     const nextSupply = ticksToSec(SUPPLY.interval - (tick % SUPPLY.interval));
-    const win = ts.streak.kills.filter((k) => tick - k < STREAK.window);
+    const win = streakKills(m, team);
     const sActive = streakActive(m, team);
     const eActive = streakActive(m, (1 - team));
     const squads = ts.squads.map((sq) => {
@@ -82,7 +82,7 @@ export function buildHudModel(m, team) {
     });
     return {
         time: t,
-        phase: phaseOf(t),
+        phase: phaseOf(tick),
         main: {
             alive: main.alive,
             hp: main.hp,
@@ -97,13 +97,15 @@ export function buildHudModel(m, team) {
             strain: main.strain,
             strainMax: SWORD.strainMax,
             overloadLeft: main.overloadEnd >= 0 && tick < main.overloadEnd ? ticksToSec(main.overloadEnd - tick) : 0,
+            sprint: { running: main.running, left: main.winded ? 0 : ticksToSec(main.breath) / (SPRINT.cooldown / SPRINT.duration), rest: main.winded ? ticksToSec(SPRINT.cooldown - main.breath) : 0 },
         },
         stance: ts.stance,
         soldiers: livingSoldiers(m, team),
         enemySoldiersVisible: visSoldiers,
         enemyMain: enemyMainVisible ? { hp: enemyMainActor.hp, shield: enemyMainActor.shield } : null,
         nextWave,
-        nextWaveBase: curBase,
+        nextWaveBase: wave.base,
+        nextWaveOwn: Math.min(own.adjusted, own.room),
         supplyIn: m.pickup ? 0 : nextSupply,
         pickupOnMap: !!m.pickup,
         streak: {
@@ -129,5 +131,4 @@ export function formatWaveArithmetic(w) {
     const cap = w.capacityRoom < adj ? `capacity room ${w.capacityRoom}` : 'capacity ok';
     return `Base ${w.base} ${w.ownBonus ? '+ streak 1 ' : ''}${w.enemyPenalty ? '− enemy streak 1 ' : ''}= ${adj}; ${cap}; received ${w.spawned}`;
 }
-export const HUD_CONSTANTS = { mainHp: MAIN.hp, squadSlots: SQUAD.slots };
 //# sourceMappingURL=hudModel.js.map

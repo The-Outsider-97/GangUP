@@ -8,6 +8,7 @@
     "build": "tsc -p tsconfig.build.json && node tools/build-static.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "tsx --test tests/*.test.ts",
+    "test:e2e": "npm run build && node tests/e2e/phones.mjs && node tests/e2e/cameras.mjs && node tests/e2e/phone3d.mjs",
     "test:py": "python3 -m unittest discover -s tests_py -t . -v",
     "play": "npm run build && python3 -m slai.server",
     "audio:check": "tsc -p tsconfig.build.json && node tools/audio-manifest.mjs",

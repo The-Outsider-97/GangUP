@@ -1,8 +1,10 @@
-import { STREAK } from '../engine/constants.js';
-import { formatWaveArithmetic } from './hudModel.js';
+import { MAX_SOLDIERS, SPRINT, STREAK, ticksToSec } from '../engine/constants.js';
+import { formatWaveArithmetic, phaseOf } from './hudModel.js';
+import { TEAM_NAME } from './view.js';
 /** Conflict-free map, GDD 15.1 (shown in the menu and the pause screen). */
 export const KEY_HELP = [
     ['W / S / A / D', 'Forward / backward / rotate left / rotate right'],
+    ['Shift (hold) + W', `Sprint forward for up to ${ticksToSec(SPRINT.duration)} s, then ${ticksToSec(SPRINT.cooldown)} s of rest; meanwhile your shield is ${Math.round(100 - 100 * SPRINT.shield)} % weaker`],
     ['Left click (hold)', 'Rifle fire, or Wide Swipe with the sword'],
     ['Shift + left click', 'Focused Thrust (sword equipped)'],
     ['Tab / R', 'Switch rifle ↔ sword / reload rifle'],
@@ -16,6 +18,14 @@ export const KEY_HELP = [
     ['L, then right click member', 'Set squad leader'],
     ['Z / X / C / V', 'Doctrine: Defend / Press / Harass / Disengage'],
     ['H / G', 'Hold position / cycle Compact → Line → Spread'],
+    ['T', 'Switch between 2D and 3D at any moment'],
+    ['B', 'Next camera: whole arena, follow and turn, follow without turning, first person'],
+    ['P', 'First person and back (3D)'],
+    ['N / Shift + N · J', 'Camera: follow the selected soldier, then the next / previous one · back to your Main. You go on driving the Main'],
+    ['Right button (hold) + move', '3D, in every camera: turn and tilt it. All the way round behind a unit, 60° to either side over the arena and in first person. A short right click gives the order'],
+    ['Mouse wheel', 'Zoom (not over the whole arena or in first person)'],
+    ['Mouse, first person', 'Click the picture: the mouse turns your Main (Esc frees it), a right click orders to the yellow dot'],
+    ['Small map (3D)', 'Right click and Ctrl + drag work on it as in 2D'],
     ['Esc / Space', 'Cancel targeting or open menu / pause'],
     ['M', 'Mute / unmute all sound'],
 ];
@@ -25,11 +35,22 @@ function el(id) {
         throw new Error('missing element #' + id);
     return e;
 }
+/** A player's name inside markup. */
+export const text = (s) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const f1 = (n) => n.toFixed(1);
+/** Who plays a team and how well its decisions are served: policy, mean latency, share answered by the scripted fallback. */
+export function controllerLine(d) {
+    if (!d)
+        return 'Player';
+    if (d.cfg.mode === 'baseline')
+        return 'NPC (scripted)';
+    const s = d.stats, share = s.decisions ? Math.round((100 * s.fallbackDecisions) / s.decisions) : 0;
+    return `SLAI${s.degraded ? ' (offline: scripted fallback)' : ''} · ${s.avgLatencyMs.toFixed(0)} ms · fallback ${share} %`;
+}
 export class Hud {
     last = '';
     e = {
-        bHp: el('b-hp'), tHp: el('t-hp'), bSh: el('b-sh'), tSh: el('t-sh'), bonus: el('tag-bonus'), dead: el('tag-dead'),
+        bHp: el('b-hp'), tHp: el('t-hp'), bSh: el('b-sh'), tSh: el('t-sh'), bonus: el('tag-bonus'), dead: el('tag-dead'), bSprint: el('b-sprint'), tSprint: el('t-sprint'),
         mode: el('t-mode'), ammo: el('t-ammo'), bStrain: el('b-strain'), tStrain: el('t-strain'), reload: el('tag-reload'), overload: el('tag-overload'),
         stDef: el('st-def'), stOff: el('st-off'), soldiers: el('t-soldiers'), seen: el('t-seen'),
         wave: el('t-wave'), waveBase: el('t-wavebase'), waveLog: el('t-wavelog'), supply: el('t-supply'),
@@ -49,7 +70,53 @@ export class Hud {
         for (let i = 0; i < STREAK.kills; i++)
             this.e.pips.appendChild(document.createElement('b'));
     }
-    update(h, selectedSquad, mode, director, opponent) {
+    /** Which team is followed (spectators only): the switch, and one team's panels or both teams' table. */
+    following(view) {
+        el('follow').classList.toggle('hidden', !view.spectating || view.neutral !== null);
+        for (const b of document.querySelectorAll('[data-follow]'))
+            b.setAttribute('aria-pressed', String(b.dataset.follow === view.follow));
+        this.names = [view.name(0), view.name(1)];
+        for (const e of [el('hud'), this.e.squads]) {
+            e.classList.toggle('both', view.both);
+            e.classList.toggle('shared', view.shared);
+        }
+        el('t-versus').textContent = `${this.names[0]} v ${this.names[1]}`;
+        document.querySelector('#c-main .label').textContent = view.spectating && view.single !== null ? `Main · ${TEAM_NAME[view.single]}` : 'Main';
+        for (const c of this.cards)
+            delete c.dataset.k;
+    }
+    names = [TEAM_NAME[0], TEAM_NAME[1]];
+    /** What both players may know: who plays, and the time. Everything else belongs to one of them. */
+    updateShared(ticks) {
+        this.clock({ time: ticksToSec(ticks), phase: phaseOf(ticks) });
+        this.e.enemy.textContent = this.e.slai.textContent = '';
+        this.e.last.classList.add('hidden');
+    }
+    /** Both teams at once, with neutral words. */
+    updateBoth(models, directors) {
+        const e = this.e, first = models[0];
+        const line = (h, team) => {
+            const s = h.streak;
+            const cells = [text(this.names[team]), h.main.alive ? `${Math.ceil(h.main.hp)} / ${h.main.hpMax} HP` : 'defeated', `${Math.ceil(h.main.shield)} / ${h.main.shieldMax}`, `${h.soldiers} / ${MAX_SOLDIERS}`,
+                `${f1(h.nextWave)} s (${h.nextWaveBase})`, s.active ? `active ${f1(s.activeLeft)} s` : s.cooldownLeft > 0 ? `cooldown ${f1(s.cooldownLeft)} s` : `${s.kills} / ${s.need} kills`,
+                controllerLine(directors.find((d) => d.team === team))];
+            return `<tr class="t${team}">${cells.map((c) => `<td>${c}</td>`).join('')}</tr>`;
+        };
+        el('t-duel').innerHTML = line(models[0], 0) + line(models[1], 1);
+        this.clock(first);
+        e.enemy.textContent = first.pickupOnMap ? 'Supply pickup is on the map' : `Next supply in ${f1(first.supplyIn)}s`;
+        e.slai.textContent = '';
+        const stands = [0, 1].filter((t) => models[t].lastStand.own !== null).map((t) => `${this.names[t]} LAST STAND ${f1(models[t].lastStand.own)}s`);
+        e.last.classList.toggle('hidden', !stands.length);
+        e.last.classList.remove('good');
+        if (stands.length)
+            e.last.textContent = stands.join(' · ');
+    }
+    clock(h) {
+        this.e.phase.textContent = `${h.phase} phase`;
+        this.e.time.textContent = `${Math.floor(h.time / 60)}:${String(Math.floor(h.time % 60)).padStart(2, '0')}`;
+    }
+    update(h, selectedSquad, director, opponent, enemy = 'Enemy') {
         const e = this.e;
         const m = h.main;
         e.bHp.style.width = `${Math.max(0, (100 * m.hp) / m.hpMax)}%`;
@@ -57,6 +124,11 @@ export class Hud {
         e.bHp.style.background = m.hp / m.hpMax > 0.4 ? '#3ddc84' : m.hp / m.hpMax > 0.1 ? '#facc15' : '#ff5d5d';
         e.bSh.style.width = `${Math.max(0, (100 * m.shield) / m.shieldMax)}%`;
         e.tSh.textContent = `Shield ${Math.ceil(m.shield)} / ${m.shieldMax}`;
+        const run = m.sprint, bar = e.bSprint.parentElement;
+        e.bSprint.style.width = `${100 * (run.rest ? 1 - run.rest / ticksToSec(SPRINT.cooldown) : run.left / ticksToSec(SPRINT.duration))}%`;
+        e.tSprint.textContent = run.rest ? `Sprint in ${f1(run.rest)} s` : `Sprint ${f1(run.left)} s`;
+        bar.classList.toggle('rest', run.rest > 0);
+        bar.classList.toggle('on', run.running);
         e.bonus.classList.toggle('hidden', !m.shieldBonus);
         e.dead.classList.toggle('hidden', m.alive);
         e.mode.textContent = m.mode === 'rifle' ? 'RIFLE' : 'SWORD';
@@ -78,25 +150,24 @@ export class Hud {
         e.pips.classList.toggle('active', s.active);
         [...e.pips.children].forEach((c, i) => c.classList.toggle('on', i < s.kills));
         e.streak.textContent = s.active
-            ? `ACTIVE ${f1(s.activeLeft)}s: +5 shield, +1 wave`
+            ? `ACTIVE ${f1(s.activeLeft)}s: +${STREAK.shieldBonus} shield, +1 wave`
             : s.cooldownLeft > 0
                 ? `Cooldown ${f1(s.cooldownLeft)}s`
                 : s.kills > 0
                     ? `${s.kills}/${s.need} kills · window ${f1(s.windowLeft)}s`
-                    : `${s.need} kills in 30 s starts a streak`;
+                    : `${s.need} kills in ${ticksToSec(STREAK.window)} s starts a streak`;
         e.estreak.textContent = s.enemyActive ? `Enemy streak ${f1(s.enemyActiveLeft)}s: −1 to your waves` : '';
-        e.phase.textContent = `${h.phase} phase`;
-        e.time.textContent = `${Math.floor(h.time / 60)}:${String(Math.floor(h.time % 60)).padStart(2, '0')}`;
-        e.enemy.textContent = h.enemyMain ? `Enemy Main in view: HP ${Math.ceil(h.enemyMain.hp)} · shield ${Math.ceil(h.enemyMain.shield)}` : 'Enemy Main not in view';
+        this.clock(h);
+        e.enemy.textContent = h.enemyMain ? `${enemy} Main in view: HP ${Math.ceil(h.enemyMain.hp)} · shield ${Math.ceil(h.enemyMain.shield)}` : `${enemy} Main not in view`;
         if (director) {
             const st = director.stats;
             e.slai.textContent = st.degraded ? `${opponent}: fallback (offline)` : `${opponent}: ${st.lastPolicy} · ${st.avgLatencyMs.toFixed(1)} ms`;
             e.slai.style.color = st.degraded ? '#ffb020' : '';
         }
         else
-            e.slai.textContent = mode === 'spectate' ? 'Spectating' : '';
+            e.slai.textContent = '';
         const ls = h.lastStand;
-        const txt = ls.own !== null ? `LAST STAND ${f1(ls.own)}s` : ls.enemy !== null ? `ENEMY LAST STAND ${f1(ls.enemy)}s` : '';
+        const txt = ls.own !== null ? `LAST STAND ${f1(ls.own)}s` : ls.enemy !== null ? `${enemy.toUpperCase()} LAST STAND ${f1(ls.enemy)}s` : '';
         e.last.classList.toggle('hidden', !txt);
         e.last.classList.toggle('good', ls.own === null && ls.enemy !== null);
         if (txt)

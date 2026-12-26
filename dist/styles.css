@@ -27,6 +27,7 @@ kbd { background: #222a33; border: 1px solid var(--edge); border-bottom-width: 2
 .bar { position: relative; height: 15px; margin: 3px 0; background: #07090c; border: 1px solid var(--edge); border-radius: 3px; overflow: hidden; }
 .bar i { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--green); transition: width .08s linear; }
 .bar.shield i { background: var(--shield); }
+.bar.sprint i { background: #8aa0ff; } .bar.sprint.rest i { background: #56607a; } .bar.sprint.on i { background: var(--gold); }
 .bar.strain i { background: var(--warn); }
 .bar span { position: relative; display: block; text-align: center; font-size: 10px; line-height: 14px; font-weight: 700; text-shadow: 0 1px 2px #000; }
 .tags { min-height: 17px; display: flex; gap: 4px; flex-wrap: wrap; }
@@ -43,6 +44,18 @@ kbd { background: #222a33; border: 1px solid var(--edge); border-bottom-width: 2
 
 #stagewrap { position: relative; min-height: 0; }
 #stage { width: 100%; height: 100%; display: block; outline: none; cursor: crosshair; }
+#stage3d { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+#stagewrap.three #stage { position: relative; }
+#stagewrap.turning #stage { cursor: grabbing; }
+#stagewrap.locked #stage { cursor: none; }
+#viewbar { position: absolute; left: 10px; top: 8px; display: flex; gap: 4px; }
+#viewbar { flex-wrap: wrap; max-width: calc(100% - 20px); }
+#viewbar button { padding: 3px 9px; font-size: 12px; margin: 0; background: rgba(16,21,27,.85); }
+#viewbar button[aria-pressed=true] { background: var(--green); border-color: var(--green); color: #04140b; }
+#v-soldier { display: flex; align-items: center; gap: 4px; margin-left: 8px; }
+#v-soldier:not(.on) #v-prev, #v-soldier:not(.on) #v-home, #v-soldier:not(.on) #v-place { display: none; }
+#v-soldier #v-next::before { content: "Follow a soldier (N)"; } #v-soldier.on #v-next::before { content: "▶"; }
+#v-place { padding: 3px 8px; font-size: 12px; background: rgba(30,26,8,.85); border: 1px solid var(--gold); border-radius: 6px; color: var(--gold); }
 #toasts { position: absolute; left: 10px; bottom: 10px; display: flex; flex-direction: column; gap: 4px; pointer-events: none; max-width: 56%; }
 .toast { background: rgba(12,16,21,.88); border: 1px solid var(--edge); border-left: 3px solid var(--dim); padding: 4px 8px; border-radius: 4px; animation: fade 5.5s forwards; }
 .toast.warn { border-left-color: var(--warn); }
@@ -110,3 +123,53 @@ table.stats td:not(:first-child) { text-align: right; }
   #squads { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .cell { min-width: 130px; }
 }
+
+/* spectator: which team is followed, and both teams' status side by side */
+.follow { display: flex; gap: 4px; margin-top: 4px; }
+.follow button { padding: 2px 8px; font-size: 11px; line-height: 1.4; }
+.follow button[aria-pressed='true'] { outline: 2px solid #ffe066; font-weight: 700; }
+#c-duel { display: none; }
+#hud.both #c-duel { display: block; flex: 4 1 520px; }
+#hud.both #c-main, #hud.both #c-weapon, #hud.both #c-stance, #hud.both #c-reinf, #hud.both #c-streak { display: none; }
+#squads.both { display: none; }
+.duel { width: 100%; border-collapse: collapse; font-size: 12px; }
+.duel th { text-align: left; font-weight: 600; opacity: 0.7; padding: 1px 8px 1px 0; }
+.duel td { padding: 2px 8px 2px 0; white-space: nowrap; }
+.duel tr.t0 td:first-child { color: #3ddc84; font-weight: 700; }
+.duel tr.t1 td:first-child { color: #ff5d5d; font-weight: 700; }
+
+/* playing with phones: the lobby, and the shared screen of two players */
+.panel.wide { width: min(760px, 100%); }
+.join { display: flex; gap: 18px; align-items: flex-start; flex-wrap: wrap; margin-bottom: 12px; }
+#l-qr { width: 232px; height: 232px; image-rendering: pixelated; border-radius: 6px; }
+.url { font-size: 22px; font-weight: 700; margin-bottom: 8px; user-select: text; }
+.code { font: 800 54px/1.1 ui-monospace, monospace; letter-spacing: .18em; color: var(--gold); user-select: text; }
+.code.dead { opacity: .35; text-decoration: line-through; }
+#l-seats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 6px 0 12px; }
+.seat { border: 1px solid var(--edge); border-left: 4px solid var(--green); border-radius: 6px; padding: 8px 10px; background: #10151b; overflow-wrap: anywhere; }
+.seat.t1 { border-left-color: var(--red); }
+.seat b { display: block; font-size: 16px; }
+.seat .ok { color: var(--green); }
+.controls { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 6px; }
+.controls label:last-child { grid-column: 1 / -1; }
+#lobby .form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+
+#lobby .foot { position: sticky; bottom: -14px; margin: 0 -22px -18px; padding: 8px 22px 12px; background: var(--panel); border-top: 1px solid var(--edge); border-radius: 0 0 10px 10px; }
+#lobby .foot .sub { margin: 0 0 4px; }
+@media (max-width: 640px) { #lobby .form, #l-seats { grid-template-columns: 1fr; } }
+#l-problem:empty { display: none; }
+#lobby:not(.pvp) .only-pvp { display: none; }
+#l-form #m-mode-row, #l-form #m-follow-row, #lobby:not(.pvs) #m-url-row, #lobby.pvp #m-diff-row, #lobby.pvp #m-view-row, #lobby.pvp #m-fog-row, #lobby.pvp:not(.look3d) #m-quality-row { display: none; }
+#lobby.pvp.look3d #m-quality-row { display: grid !important; }
+#p-seats .controls { margin: 4px 0 10px; }
+#c-shared { display: none; }
+#hud.shared .cell { display: none; }
+#hud.shared #c-shared { display: block; flex: 4 1 320px; }
+#hud.shared #c-time { display: block; }
+#squads.shared { display: none; }
+#lobby label, #lobby select { min-width: 0; max-width: 100%; }
+#lobby select { width: 100%; }
+/* a panel higher than the window can be scrolled to both ends */
+.screen { align-items: flex-start; }
+.screen > .panel { margin: auto; }
+button:disabled { opacity: .45; cursor: default; filter: none; }

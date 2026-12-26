@@ -20,8 +20,22 @@ export class NavGrid {
   readonly h: number;
   private blocked: Record<NavClass, Uint8Array>;
   private cache = new Map<string, Float64Array>();
+  /**
+   * Fields kept for all matches of this process instead of the last 96 of each one (headless runs only: a field depends on
+   * nothing but the map and its goal cell, and computing them is over half the cost of a match). Results are identical with or without it.
+   */
+  static shareFields(limit: number): void {
+    NavGrid.shared = limit > 0 ? new Map() : null;
+    NavGrid.limit = limit > 0 ? limit : 96;
+  }
+  private static shared: Map<string, Map<string, Float64Array>> | null = null; // map id -> its fields
+  private static limit = 96;
 
   constructor(private arena: Arena) {
+    if (NavGrid.shared) {
+      this.cache = NavGrid.shared.get(arena.id) ?? this.cache;
+      NavGrid.shared.set(arena.id, this.cache);
+    }
     this.w = Math.ceil(arena.width);
     this.h = Math.ceil(arena.height);
     this.blocked = { small: this.buildBlocked(RADII.small), large: this.buildBlocked(RADII.large) };
@@ -139,7 +153,7 @@ export class NavGrid {
         }
       }
     }
-    if (this.cache.size >= 96) this.cache.delete(this.cache.keys().next().value as string);
+    if (this.cache.size >= NavGrid.limit) this.cache.delete(this.cache.keys().next().value as string);
     this.cache.set(key, dist);
     return dist;
   }

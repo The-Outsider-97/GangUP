@@ -1,4 +1,4 @@
-import { CONTACT, DOCTRINE, DT, HEAL, MAIN, MOVING_SPEED_THRESHOLD, RIFLE, SHIELD, SOLDIER, SPREAD_DEG, SWORD, deg, } from './constants.js';
+import { CONTACT, DOCTRINE, DT, HEAL, MAIN, MOVING_SPEED_THRESHOLD, RIFLE, SHIELD, SOLDIER, SPREAD_DEG, SPRINT, SWORD, VISION, auraRings, deg, } from './constants.js';
 import { angleDiff, nearestObstacle, rayCircle, segmentBlocked, clamp } from './geom.js';
 // ------------------------------------------------------------------ helpers
 export function rifleSpec(a) {
@@ -18,12 +18,19 @@ export function attackMultiplier(m, a) {
     const sq = a.squadSlot ? m.teams[a.team].squads[a.squadSlot - 1] : null;
     return SOLDIER.damageMult * (sq ? DOCTRINE[sq.doctrine].damage : 1);
 }
+/** What a soldier gets from its Main's presence, or null. */
+export function auraOf(m, a) {
+    if (a.kind !== 'soldier')
+        return null;
+    const main = m.mainOf(a.team), d = main.alive ? Math.hypot(main.x - a.x, main.y - a.y) : Infinity;
+    return auraRings(m.rules).find((r) => d <= r.radius) ?? null;
+}
 /** Incoming shield-durability multiplier k (Press = 1.25, applied to shield loss, never to body damage). */
 export function shieldConsumption(m, v) {
-    if (v.kind === 'main' || v.squadSlot === 0)
-        return 1;
-    const sq = m.teams[v.team].squads[v.squadSlot - 1];
-    return DOCTRINE[sq.doctrine].shieldTaken;
+    if (v.kind === 'main')
+        return v.running && m.rules >= 3 ? 1 / SPRINT.shield : 1;
+    const doctrine = v.squadSlot === 0 ? 1 : DOCTRINE[m.teams[v.team].squads[v.squadSlot - 1].doctrine].shieldTaken;
+    return doctrine / (auraOf(m, v)?.shield ?? 1);
 }
 /** The rear shield covers a 120-degree arc: dot(f, i) <= -0.5 and shield HP > 0 (GDD 7.1, R6.1). */
 export function shieldProtects(def, ox, oy) {
@@ -132,7 +139,7 @@ export function tryFire(m, a) {
     a.lastCombatTick = m.tick; // attack attempt resets shield regeneration even on a miss
     a.stats.shots++;
     const moving = isMoving(a);
-    const half = deg(a.kind === 'main' ? (moving ? SPREAD_DEG.mainMoving : SPREAD_DEG.mainStill) : moving ? SPREAD_DEG.soldierMoving : SPREAD_DEG.soldierStill);
+    const half = deg(a.kind === 'main' ? (moving ? SPREAD_DEG.mainMoving : SPREAD_DEG.mainStill) : moving ? SPREAD_DEG.soldierMoving : SPREAD_DEG.soldierStill) * (auraOf(m, a)?.spread ?? 1);
     const ang = a.theta + m.rngSpread.signed(half); // uniform signed angular deviation
     const dx = Math.cos(ang);
     const dy = Math.sin(ang);
@@ -150,8 +157,8 @@ export function tryFire(m, a) {
             best = o;
         }
     }
-    if (tObs !== null && (best === null || tObs <= bestT + 0.001)) {
-        // solid cover wins ties within 1 mm (6.5)
+    if (tObs !== null && (best === null || tObs <= bestT + VISION.tieEpsilon)) {
+        // solid cover wins ties (6.5)
         m.emit('shot', { actor: a.id, x0: ox, y0: oy, x1: ox + dx * tObs, y1: oy + dy * tObs, result: 'cover' });
         return true;
     }
@@ -245,7 +252,7 @@ export function applyContact(m, a, b) {
     const bShield = shieldProtects(b, a.x, a.y);
     const hit = (v, shieldValid, other) => {
         if (shieldValid) {
-            const loss = Math.min(v.shield, CONTACT.shieldDamage);
+            const loss = Math.min(v.shield, CONTACT.shieldDamage * (m.rules >= 4 ? shieldConsumption(m, v) : 1));
             v.shield -= loss;
             v.lastCombatTick = m.tick;
             m.damageLog.push({ seq: m.nextSeq(), tick: m.tick, attacker: other.id, victim: v.id, kind: 'collision', applied: 0, body: 0, shield: loss, blocked: true });

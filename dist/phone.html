@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#000000">
+<meta name="mobile-web-app-capable" content="yes">
+<title>GangUP</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="phone.css">
+</head>
+<body>
+<main id="gate"><h1>GANG<span>UP</span></h1><div id="card" class="card" role="status">Reaching the host …</div></main>
+
+<div id="play" class="hidden">
+  <canvas id="view3d" class="hidden" aria-hidden="true"></canvas>
+  <canvas id="map"></canvas>
+  <div id="top">
+    <div id="hud">
+      <div class="bars"><i class="bar"><b id="h-hp"></b><span id="h-hpt"></span></i><i class="bar shield"><b id="h-sh"></b><span id="h-sht"></span></i></div>
+      <span id="h-weapon"></span><span id="h-stance"></span><span id="h-soldiers"></span><span id="h-wave"></span><span id="h-streak"></span>
+      <button id="b-look" type="button" aria-label="Switch between 2D and 3D">3D</button>
+      <button id="b-view" type="button">◉ View</button>
+      <button id="b-menu" type="button" aria-label="Menu">☰</button>
+    </div>
+    <div id="squads"></div>
+  </div>
+  <div id="last" class="hidden" role="alert"></div>
+  <div id="hint" class="hidden"><span></span><button id="b-watch" type="button" class="hidden">Camera: follow</button><button id="b-cancel" type="button">Cancel</button></div>
+  <div id="orders" class="hidden"></div>
+  <div id="views" class="hidden" role="group" aria-label="Camera"></div>
+  <div id="notes" aria-live="polite"></div>
+  <div id="stick" role="application" aria-label="Drive: up is the way your Main faces"><i></i><span id="h-sprint">SPRINT</span></div>
+  <div id="look">
+    <div id="tail" class="hidden"><button id="t-prev" type="button" aria-label="Previous soldier">◀</button><span id="t-place"></span><button id="t-next" type="button" aria-label="Next soldier">▶</button><button id="t-home" type="button">Back to Main</button></div>
+    <button id="b-main" type="button" class="hidden">◎ Back</button>
+    <button id="b-centre" type="button" class="hidden">◎ Centre</button>
+  </div>
+  <div id="fight">
+    <button id="b-stance" type="button"></button>
+    <button id="b-reload" type="button">Reload</button>
+    <button id="b-switch" type="button"></button>
+    <button id="b-thrust" type="button">Thrust</button>
+    <button id="b-fire" type="button">FIRE</button>
+  </div>
+  <div id="cover" class="hidden"><div class="card" role="alertdialog"></div></div>
+</div>
+<div id="turn"><div><b>Turn your phone</b><p>GangUP is played in landscape.</p></div></div>
+<noscript>GangUP needs JavaScript.</noscript>
+<script type="module" src="js/client/phone/main.js"></script>
+</body>
+</html>

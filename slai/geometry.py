@@ -52,37 +52,29 @@ def line_of_sight_clear(terrain: dict, a: dict, b: dict) -> bool:
 def nearest_free(terrain: dict, x: float, y: float, pad: float = 0.6, max_r: float = 8.0) -> tuple[float, float]:
     if is_free(terrain, x, y, pad):
         return x, y
-    best, bd = (clamp(x, 1, terrain["width"] - 1), clamp(y, 1, terrain["height"] - 1)), 1e9
     r = 0.5
     while r <= max_r:
-        for k in range(24):
-            a = 2 * math.pi * k / 24
-            px, py = x + math.cos(a) * r, y + math.sin(a) * r
-            if is_free(terrain, px, py, pad):
-                d = math.hypot(px - x, py - y)
-                if d < bd:
-                    best, bd = (px, py), d
-        if bd < 1e9:
-            return best
+        ring = [(x + math.cos(2 * math.pi * k / 24) * r, y + math.sin(2 * math.pi * k / 24) * r) for k in range(24)]
+        free = [p for p in ring if is_free(terrain, p[0], p[1], pad)]
+        if free:
+            return min(free, key=lambda p: _inward(terrain, p))
         r += 0.5
-    return best
+    return clamp(x, 1, terrain["width"] - 1), clamp(y, 1, terrain["height"] - 1)
+
+
+def _inward(terrain: dict, p: tuple[float, float]) -> tuple[float, float, float]:
+    """Order among equally near points: the one nearer the middle line first. The same for both teams on a mirrored map; taking the first angle tried put one team's
+    squads in front of a wall and the other's behind it."""
+    return round(abs(p[0] - terrain["width"] / 2), 3), round(abs(p[1] - terrain["height"] / 2), 3), round(p[1], 3)
 
 
 def cover_point(terrain: dict, threat: dict, near: dict, search: float = 14.0) -> tuple[float, float] | None:
     """A free point near `near` whose line to `threat` is blocked by cover (a defensible position)."""
-    best, bd = None, 1e9
     for ring in (3.0, 6.0, 9.0, 12.0):
         if ring > search:
             break
-        for k in range(16):
-            a = 2 * math.pi * k / 16
-            px, py = near["x"] + math.cos(a) * ring, near["y"] + math.sin(a) * ring
-            if not is_free(terrain, px, py, 0.8):
-                continue
-            if not line_of_sight_clear(terrain, {"x": px, "y": py}, threat):
-                d = math.hypot(px - near["x"], py - near["y"])
-                if d < bd:
-                    best, bd = (px, py), d
-        if best:
-            return best
-    return best
+        spots = [(near["x"] + math.cos(2 * math.pi * k / 16) * ring, near["y"] + math.sin(2 * math.pi * k / 16) * ring) for k in range(16)]
+        spots = [p for p in spots if is_free(terrain, p[0], p[1], 0.8) and not line_of_sight_clear(terrain, {"x": p[0], "y": p[1]}, threat)]
+        if spots:
+            return min(spots, key=lambda p: _inward(terrain, p))
+    return None

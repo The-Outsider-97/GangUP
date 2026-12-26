@@ -5,6 +5,7 @@ Endpoints:
   GET  /v1/health      liveness + policy info
   GET  /v1/stats       observability snapshot
   POST /v1/decide      {observation, feedback?} -> {schema, generation, actions, meta}
+  GET  /phones/host    WebSocket of the host page for playing with phones (slai/phones.py); the phones use a second listener of their own
   POST /v1/match_end   {seed, team, winner, episode?} -> post-match learning step (idempotent per episode)
 """
 from __future__ import annotations
@@ -15,11 +16,13 @@ import mimetypes
 import os
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-from . import __version__
+from . import __version__, ws
 from .orchestrator import Orchestrator
+from .phones import DEFAULT_PORT, HOST_MESSAGE, Phones
 from .policy import DEFAULT_WEIGHTS
 from .schema import SchemaError
 
@@ -27,7 +30,7 @@ MAX_BODY = 4 * 1024 * 1024
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def make_handler(orch: Orchestrator, dist_dir: str, quiet: bool):
+def make_handler(orch: Orchestrator, dist_dir: str, quiet: bool, phones: Phones | None = None):
     lock = threading.Lock()  # one decision at a time keeps per-match state simple and replays reproducible
 
     class Handler(BaseHTTPRequestHandler):
@@ -66,7 +69,24 @@ def make_handler(orch: Orchestrator, dist_dir: str, quiet: bool):
                 return self._json(200, orch.stats())
             if path == "/v1/learning":
                 return self._json(200, orch.learner.status())
+            if path == "/phones/host":
+                return self._phones_host()
             return self._static(path)
+
+        def _phones_host(self) -> None:
+            """Only the game's own page on this computer: any website could otherwise open this address from the host's browser."""
+            port = self.server.server_address[1]
+            host = (self.headers.get("Host") or "").lower()
+            if phones is None:
+                return self._json(404, {"error": "phones are switched off"})
+            if self.client_address[0] not in ("127.0.0.1", "::1") or host not in {f"{n}:{port}" for n in ("127.0.0.1", "localhost", "[::1]")} or self.headers.get("Origin") != f"http://{host}":
+                return self._json(403, {"error": "only for the game's own page on this computer"})
+            try:
+                link = ws.upgrade(self, max_message=HOST_MESSAGE)
+            except ws.Refused:
+                return self._json(400, {"error": "a WebSocket is needed here"})
+            phones.host(link)
+            link.finish()
 
         def do_POST(self):  # noqa: N802
             path = urlparse(self.path).path
@@ -79,8 +99,9 @@ def make_handler(orch: Orchestrator, dist_dir: str, quiet: bool):
                 return self._json(400, {"error": "invalid json"})
             if path == "/v1/decide":
                 try:
+                    asked = time.perf_counter()
                     with lock:
-                        resp = orch.decide(body.get("observation"), body.get("feedback"))
+                        resp = orch.decide(body.get("observation"), body.get("feedback"), time.perf_counter() - asked)
                     return self._json(200, resp)
                 except SchemaError as e:
                     return self._json(400, {"error": f"schema: {e}"})
@@ -125,19 +146,26 @@ def _abs(p: str | None) -> str | None:
     return os.path.abspath(p) if p else p
 
 
+DEFAULT_PLAN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "plan.json")
+
+
 def serve(host: str = "127.0.0.1", port: int = 8765, dist_dir: str | None = None, weights: str = DEFAULT_WEIGHTS,
           telemetry: str | None = None, quiet: bool = False, adaptive: str | None = None, agents: str = "lite", strict: bool = False,
           budgets: dict | None = None, slai_root: str | None = None, safety_enforcing: bool = False, enabled=None,
           learning: str = "off", learning_dir: str | None = None, learning_opts: dict | None = None,
-          knowledge_db: str | None = None) -> ThreadingHTTPServer:
+          knowledge_db: str | None = None, plan: str | None = None, phones: dict | None = None) -> ThreadingHTTPServer:
+    """``phones``: options of slai.phones.Phones (port, addresses ...); ``{"off": True}`` leaves playing with phones out."""
     # resolve every path first: loading the real agents changes the working directory to the SLAI repository root
     dist = os.path.abspath(dist_dir or os.path.join(ROOT, "dist"))
     weights, telemetry, adaptive = _abs(weights), _abs(telemetry), _abs(adaptive)
     orch = Orchestrator(weights_path=weights, adaptive_path=adaptive, telemetry_path=telemetry, agents=agents, strict=strict,
                         budgets=budgets, slai_root=slai_root, safety_enforcing=safety_enforcing, enabled=enabled,
                         learning=learning, learning_dir=_abs(learning_dir) if learning != "off" else None, learning_opts=learning_opts,
-                        knowledge_db=_abs(knowledge_db))
-    srv = ThreadingHTTPServer((host, port), make_handler(orch, dist, quiet))
+                        knowledge_db=_abs(knowledge_db), plan=_abs(plan))
+    options = dict(phones or {})
+    room = None if options.pop("off", False) else Phones(dist, quiet=quiet, **options)
+    srv = ThreadingHTTPServer((host, port), make_handler(orch, dist, quiet, room))
+    srv.phones = room  # type: ignore[attr-defined]
     srv.orchestrator = orch  # type: ignore[attr-defined]
     return srv
 
@@ -152,7 +180,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--agents", choices=("real", "lite"), default="real",
                     help="real = the actual SLAI agents from <SLAI>/src/agents (default); lite = the self-contained stdlib agents in slai/agents")
-    ap.add_argument("--strict-agents", action="store_true", help="refuse to start unless all eight real agents load")
+    ap.add_argument("--strict-agents", action="store_true", help="refuse to start unless all nine real agents load")
     ap.add_argument("--slai-root", default=None, help="SLAI repository root (default: auto-detect, or $SLAI_ROOT)")
     ap.add_argument("--budget", action="append", default=[], metavar="AGENT=MS",
                     help="per-call time cap for a real agent, e.g. --budget safety=400 (defaults: perception 150, knowledge 80, planning 120, collaborative 250, safety 250)")
@@ -164,12 +192,16 @@ def main(argv: list[str] | None = None) -> None:
                     help="state directory of the learner (checkpoints per head and schema, episodes.jsonl ledger)")
     ap.add_argument("--knowledge-db", default=None, metavar="FILE",
                     help="SQLite file of the tactics knowledge repository used by the real KnowledgeAgent path (default slai/data/state/knowledge.sqlite)")
+    ap.add_argument("--plan", default=DEFAULT_PLAN, metavar="FILE", help="team plan parameters (default: slai/data/plan.json); used only when the file says it was promoted")
+    ap.add_argument("--no-plan", action="store_true", help="order the squads one by one, without the team plan (the policy before the plan)")
     ap.add_argument("--adaptive", default=None, help="opponent-bias profile file (default slai/data/adaptive.json); benchmarks point it at a scratch file")
     ap.add_argument("--learning-hyper", default=None, metavar="JSON",
                     help='learner hyperparameters, e.g. \'{"temperature": 4, "learning_rate": 0.3}\' (see slai/learner.py DEFAULT_HYPER)')
     ap.add_argument("--learning-batch", type=int, default=4, help="finished episodes per optimizer step (train mode)")
     ap.add_argument("--learning-shaping", type=float, default=0.3, help="weight of the potential-based shaping reward (0 = outcome only)")
     ap.add_argument("--learning-seed", type=int, default=0, help="seed of the exploration sampler")
+    ap.add_argument("--phone-port", type=int, default=DEFAULT_PORT, help=f"port phones connect to while a lobby or match with phones is open (default {DEFAULT_PORT}; another one is used when it is taken)")
+    ap.add_argument("--no-phones", action="store_true", help="switch playing with phones off")
     ap.add_argument("--safety-enforce", action="store_true", help="let a 'block' verdict of the real SafetyAgent hold fire (default: verdicts are recorded, never enforced)")
     ap.add_argument("--safety-advisory", action="store_true", help="(default, kept for compatibility) record the real SafetyAgent's verdict, never block on it")
     args = ap.parse_args(argv)
@@ -183,7 +215,7 @@ def main(argv: list[str] | None = None) -> None:
                     args.learning, args.learning_dir,
                     {"hyper": json.loads(args.learning_hyper) if args.learning_hyper else None, "min_episodes": args.learning_batch,
                      "max_episodes": max(args.learning_batch, 8), "shaping": args.learning_shaping, "seed": args.learning_seed},
-                    args.knowledge_db)
+                    args.knowledge_db, None if args.no_plan else args.plan, {"off": True} if args.no_phones else {"port": args.phone_port})
     except RuntimeError as e:
         sys.exit(f"[slai] {e}")
     o = srv.orchestrator  # type: ignore[attr-defined]
@@ -203,6 +235,8 @@ def main(argv: list[str] | None = None) -> None:
         srv.serve_forever()
     except KeyboardInterrupt:
         print("\nshutting down")
+        if srv.phones is not None:  # type: ignore[attr-defined]
+            srv.phones.close()  # type: ignore[attr-defined]
         srv.server_close()
         o.close()
 

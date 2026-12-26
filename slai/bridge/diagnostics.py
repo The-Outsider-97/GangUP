@@ -1,7 +1,7 @@
 """``python -m slai.bridge`` : load every real SLAI agent, push synthetic decisions through the whole pipeline, and report
 what each agent actually did (real / fallback + reason), how long it took and what failed.
 
-Exit status 0 only when all eight stages were served by the real agents on every probe decision.
+Exit status 0 only when all nine stages were served by the real agents on every probe decision.
 """
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ def sample_observation(tick: int = 600, hostile: int = 3, seed: int = 4242, gap:
                 "streak": {"active": False, "remaining": 0.0, "cooldown": 0.0, "killsInWindow": 0}},
         "squads": squads, "unassigned": [s["id"] for s in soldiers if s["squad"] == 0],
         "enemies": {"visible": vis, "lastKnown": [], "enemyStreakActive": False},
-        "terrain": {"width": t["width"], "height": t["height"], "obstacles": copy.deepcopy(t["obstacles"]), "supply": t["supply"],
+        "terrain": {"width": t["width"], "hnine": t["hnine"], "obstacles": copy.deepcopy(t["obstacles"]), "supply": t["supply"],
                     "zone": t["zones"][team], "enemyZone": t["zones"][1 - team]},
         "resources": {"pickup": {"x": t["supply"]["x"], "y": t["supply"]["y"]} if isinstance(t.get("supply"), dict) and "x" in t["supply"] else None,
                       "nextPickupIn": 12.0, "nextWaveIn": 9.0, "waveBase": 5},
@@ -89,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--slai-root", default=None)
     ap.add_argument("--decisions", type=int, default=6, help="number of synthetic decisions to run (default 6)")
     ap.add_argument("--json", action="store_true", help="print the full machine-readable report")
-    ap.add_argument("--only", default=None, help="comma separated stage names to load (default: all eight)")
+    ap.add_argument("--only", default=None, help="comma separated stage names to load (default: all nine)")
     args = ap.parse_args(argv)
     enabled = tuple(x.strip() for x in args.only.split(",")) if args.only else STAGES
     print(f"GangUP SLAI bridge diagnostics (service {__version__})\n")
@@ -98,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     from . import GANGUP_AGENT_CONFIG
 
     host = RealAgentHost(root=args.slai_root, enabled=enabled, agent_config=GANGUP_AGENT_CONFIG, log=lambda m: print("  " + m, flush=True)).start()
-    orch = Orchestrator(agents="real", host=host)
+    orch = Orchestrator(agents="real", host=host, plan={})
     print(f"\nloaded {host.ready_count()}/{len(host.enabled)} real agents in {time.time() - t0:.1f}s\n")
 
     per_stage: dict = {n: [] for n in STAGES}
@@ -185,10 +185,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[{n}] traceback (most recent call last):")
             for line in sl["lastTrace"].rstrip().splitlines()[-14:]:
                 print("      " + line)
-    if st.get("compat"):
-        print("\nrepairs applied to defects in the SLAI checkout (nothing on disk was changed):")
-        for c in st["compat"]:
-            print("  -", c)
+    print(f"\nGovernance: {st['governance']['authorised']} authorisations asked, {st['governance']['blocked']} calls blocked")
     for e in errors:
         print("ERROR", e)
     if lat:
@@ -201,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
     print("real-agent use:", json.dumps(stats.get("realUse", {}), default=str))
     if args.json:
         print(json.dumps({"status": st, "perStage": per_stage, "errors": errors, "stats": stats}, default=str, indent=1))
-    print("\nRESULT:", "all eight stages served by the real SLAI agents" if ok_all and not errors else "NOT all stages are served by real agents (see lines above)")
+    print("\nRESULT:", "all nine stages served by the real SLAI agents" if ok_all and not errors else "NOT all stages are served by real agents (see lines above)")
     host.close()
     return 0 if ok_all and not errors else 1
 

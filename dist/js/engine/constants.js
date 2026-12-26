@@ -19,6 +19,8 @@ export const MAIN = {
     shield: 25,
     forward: 4.0,
     radius: 0.5,
+    /** holding Shift: forward only, as fast as a soldier (rules version 2; since version 3 limited by SPRINT) */
+    sprint: 1.5,
     accel: 12, // m/s^2 (4.3)
     turnRate: deg(180), // rad/s
     damageMult: 1.0,
@@ -69,7 +71,7 @@ export const VISION = {
     lastKnown: sec(3.0),
     perceptionInterval: 6, // ticks between an actor's visibility refreshes (10 Hz, staggered by id)
     sampleInset: 0.96, // boundary samples placed just inside the collider
-    tieEpsilon: 0.001, // 1 mm — solid cover wins ties (6.5)
+    tieEpsilon: 0.001, // 1 mm: solid cover wins ties, for sight, shots and the computer players' lanes (6.5)
 };
 // ---------------------------------------------------------------- Shield (7, R6)
 export const SHIELD = {
@@ -77,14 +79,25 @@ export const SHIELD = {
     regenDelay: sec(8.0),
     mainRegen: 2.5,
     soldierRegen: 1.0,
-    pressConsumption: 1.25,
 };
+/** Touching an enemy: the side it touches pays, `shieldDamage` where the shield covers it (more or less with the shield's bonuses, as for any blow; rules version 4), otherwise `bodyDamage`. */
 export const CONTACT = {
     bodyDamage: 5,
     shieldDamage: 1,
     pairCooldown: sec(1.0),
     rearmSeparation: 0.1,
 };
+export const AURA = [
+    { radius: 6, shield: 1.2, spread: 0.5 }, // wide enough for the soldiers without a squad, who stand 5.5 m from the Main in the defensive stance
+    { radius: 7, shield: 1.1, spread: 0.8 },
+];
+/** The rings of a match: none in version 1, the inner one 5 m wide until version 3. */
+export const auraRings = (rules) => (rules < 2 ? [] : rules < 4 ? OLD_AURA : AURA);
+const OLD_AURA = [{ ...AURA[0], radius: 5 }, AURA[1]];
+/** What a sprint costs (rules version 3): 5 s of breath, 15 s until it is back. Breath not used stays; what was used comes back at a third of the speed, so half a sprint needs half the
+ *  rest. Who runs out of breath has to wait until all of it is back. While sprinting the Main's shield takes 10 % less before it is gone. */
+export const SPRINT = { duration: sec(5), cooldown: sec(15), shield: 0.9 };
+export const RULES = 4;
 // ---------------------------------------------------------------- Healing (7.5, R6.4)
 export const HEAL = {
     lowThreshold: 50,
@@ -107,7 +120,11 @@ export const WAVE = {
 };
 export const SUPPLY = {
     interval: sec(30),
+    /** ammunition */
     mainRestore: 20,
+    /** rules version 2: the crate also brings 1 to 3 soldiers and gives back 20 to 35 % of full health and shield, both drawn anew each time */
+    soldiers: [1, 3],
+    restore: [0.2, 0.35],
     pickupRadius: 1.2,
     soldierRefill: 6,
     soldierRefillCooldown: sec(20),
@@ -146,9 +163,9 @@ export const LOCAL_AI = {
     pathBudgetExpansions: 6000, // deterministic stand-in for the 150 ms planning budget
 };
 export const SQUAD_CONTROL_INTERVAL = 30; // 2 Hz squad tactical controller (1–5 Hz)
-export const SLAI_STRATEGY_HZ = { min: 0.5, max: 2 };
 // ---------------------------------------------------------------- Match (14, R11)
 export const LAST_STAND = { hpBelow: 10, duration: sec(30) };
+/** The names of a match's phases, for the screen only: until these ticks it is early, then middle, then late. */
 export const PHASES = { earlyEnd: sec(120), middleEnd: sec(300) };
 // ---------------------------------------------------------------- Arena
 export const ARENA = { width: 100, height: 60 };

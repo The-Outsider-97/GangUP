@@ -218,6 +218,12 @@ class FakeEvaluation(Fake):
         return {"status": "success", "confidence": 0.7, "prediction": {"health_forecast": {"status": "normal"}}}
 
 
+class FakePrediction(Fake):
+    def perform_task(self, payload):
+        self._enter(payload)
+        return {"data": {"forecasts": [{"probabilities": {"close": 0.8, "hold": 0.1, "away": 0.1}}]}}
+
+
 class FakeObservability(Fake):
     def perform_task(self, payload):
         self._enter(payload)
@@ -226,7 +232,8 @@ class FakeObservability(Fake):
 
 def make_host(**overrides) -> tuple[RealAgentHost, dict]:
     fakes = {"perception": FakePerception(), "learning": FakeLearning(), "knowledge": FakeKnowledge(), "planning": FakePlanner(),
-             "collaborative": FakeCollaborative(), "safety": FakeSafety(), "evaluation": FakeEvaluation(), "observability": FakeObservability()}
+             "collaborative": FakeCollaborative(), "safety": FakeSafety(), "evaluation": FakeEvaluation(), "observability": FakeObservability(),
+             "prediction": FakePrediction()}
     fakes.update(overrides)
     host = RealAgentHost(log=lambda m: None)
     host.started = True
@@ -344,7 +351,7 @@ class RealPipelineTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 
-    def test_all_eight_stages_are_served_by_the_real_agents(self):
+    def test_all_stages_are_served_by_the_real_agents(self):
         host, f = make_host()
         o = real_orch(self.tmp.name, host)
         obs = fight_obs()
@@ -354,7 +361,7 @@ class RealPipelineTests(unittest.TestCase):
         assert_legal(self, obs, resp)
         meta = resp["meta"]
         self.assertEqual(meta["mode"], "real")
-        self.assertEqual({k: v for k, v in meta["stages"].items()}, {s: "real" for s in STAGES})
+        self.assertEqual({k: v for k, v in meta["stages"].items()}, {s: "real" for s in STAGES if s != "prediction"})  # asked only by the team plan
         self.assertIn("scene", meta)
         sent = f["perception"].calls[-1]  # the last decision's snapshot, described only in words the tokenizer was given
         self.assertEqual(sent["modality"], "text")
@@ -373,7 +380,7 @@ class RealPipelineTests(unittest.TestCase):
         o = real_orch(self.tmp.name, host)
         o.decide(fight_obs())
         s = o.agents_summary()
-        self.assertEqual((s["mode"], s["ready"], s["total"], s["missing"]), ("real", 8, 8, []))
+        self.assertEqual((s["mode"], s["ready"], s["total"], s["missing"]), ("real", 9, 9, []))
         st = o.stats()
         self.assertEqual(st["agentMode"], "real")
         self.assertEqual(st["realAgents"]["agents"]["planning"]["state"], "ready")
@@ -557,6 +564,18 @@ class RealPipelineTests(unittest.TestCase):
         self.assertTrue(any("busy" in s or "circuit open" in s for s in seen), seen)
         drain(host)
 
+    def test_a_slow_perception_agent_works_in_the_background_and_keeps_the_teams_apart(self):
+        host, f = make_host(perception=FakePerception(delay=0.06))
+        o = real_orch(self.tmp.name, host)
+        self.assertEqual(o.perception.mode, "async")
+        obs = fight_obs()
+        t0 = time.perf_counter()
+        first = o.decide(dict(obs, episode="e"))
+        self.assertLess(time.perf_counter() - t0, 0.06)
+        self.assertTrue(first["meta"]["stages"]["perception"].startswith("real (background"))
+        drain(host)
+        self.assertEqual({k[1] for k in o.perception.scene}, {obs["team"]})
+
     def test_outcome_signal_is_sent_at_match_end(self):
         host, f = make_host()
         o = real_orch(self.tmp.name, host)
@@ -599,108 +618,76 @@ class RealPipelineTests(unittest.TestCase):
 
 
 # ----------------------------------------------------------------------------------------------- the genuine agents
-class CompatTests(unittest.TestCase):
-    """Defects found in the SLAI checkout by the first run on a real machine (see slai/bridge/compat.py)."""
+@unittest.skipUnless(locate.find_root(None), "no SLAI checkout")
+class GovernedCallTests(unittest.TestCase):
+    """GangUP calls single capabilities of the agents, not ``execute``: they still pass SLAI's Governance gate and task rules, and SLAI needs no repairs."""
 
-    @staticmethod
-    def broken_modules():
-        class Own:  # stands in for planning_types.Any (SLAI's own class)
-            pass
+    def setUp(self):
+        locate.activate(locate.find_root(None))
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
 
-        tok = types.ModuleType("src.agents.base.modules.base_tokenizer")  # uses Literal without importing it
-        ptypes = types.ModuleType("src.agents.planning.planning_types")
-        ptypes.Any = Own
-        pagent = types.ModuleType("src.agents.planning_agent")
-        pagent.Any = typing.Any  # replaced by `from planning_errors import *`
-        return Own, tok, pagent, {"src.agents.base.modules.base_tokenizer": tok, "src.agents.planning.planning_types": ptypes,
-                                  "src.agents.planning_agent": pagent}
+    def gate(self, rule):
+        """The real gate over a core that answers every request with one established violation."""
+        from src.agents.governance import agent_gate as G
+        from src.agents.governance.processing_context import Decision, ProcessingDecision, RuleResult
 
-    def test_missing_literal_and_shadowed_any_are_repaired_in_memory_once(self):
-        from slai.bridge import compat
+        class Core:
+            asked = 0
 
-        Own, tok, pagent, mods = self.broken_modules()
-        with mock.patch.dict(sys.modules, mods):
-            with self.assertRaises(TypeError):
-                isinstance(1, pagent.Any)  # the failure the user saw: "typing.Any cannot be used with isinstance()"
-            done = compat.apply()
-            self.assertEqual(len(done), 2, done)
-            self.assertIs(tok.Literal, typing.Literal)
-            self.assertIs(pagent.Any, Own)
-            self.assertFalse(isinstance(1, pagent.Any))
-            self.assertTrue(isinstance(Own(), pagent.Any))
-            self.assertEqual(compat.apply(), [])  # idempotent
+            def authorize(core, ctx, precondition_failure=None):
+                core.asked += 1
+                rules = (RuleResult(rule, Decision.BLOCK, "test"),) if rule else ()
+                return ProcessingDecision(ctx.request_id, Decision.BLOCK if rule else Decision.ALLOW, rules, "v", ctx.fingerprint(), 0.0)
 
-    def test_bpe_that_folds_a_word_into_one_symbol_no_longer_crashes(self):
-        from slai.bridge import compat
+        core = Core()
+        before = G.installed_gate()
+        G.install_gate(G.AgentGate(core, classify_default_inputs=False))
+        self.addCleanup(G.install_gate, before)
+        return core
 
-        class BytePairEncoder:  # SLAI's implementation, reproduced: loops min(pairs) without a single-symbol guard
-            def __init__(self, merges, word_to_id=None, unk_token="[UNK]"):
-                self.bpe_ranks = {tuple(m): i for i, m in enumerate(merges)}
-                self.cache, self.word_to_id, self.unk_token = {}, word_to_id or {}, unk_token
+    def test_an_emergency_stop_stops_the_stage_and_the_decision_says_so(self):
+        self.gate("GOV-EMG-15")
+        host, f = make_host()
+        o = real_orch(self.tmp.name, host)
+        obs = fight_obs()
+        resp = o.decide(obs)
+        assert_legal(self, obs, resp)
+        self.assertIn("blocked by Governance (GOV-EMG-15)", resp["meta"]["stages"]["planning"])
+        self.assertGreater(host.status()["governance"]["blocked"], 0)
+        self.assertEqual(len(getattr(f["perception"], "calls", [])), 0, "the agent itself was never reached")
 
-            @staticmethod
-            def get_pairs(word):
-                return {(a, b) for a, b in zip(word, word[1:])}
+    def test_an_allowed_agent_is_authorised_again_only_after_a_while(self):
+        core = self.gate(None)
+        host, _ = make_host()
+        for _ in range(20):
+            host.call("evaluation", lambda a: 1, 1.0)
+        self.assertEqual(core.asked, 1)
+        host.governed._until["evaluation"] = 0.0
+        host.call("evaluation", lambda a: 1, 1.0)
+        self.assertEqual(core.asked, 2)
 
-            def bpe(self, token):
-                word = tuple(token) + ("</w>",)
-                pairs = self.get_pairs(word)
-                while True:
-                    bigram = min(pairs, key=lambda p: self.bpe_ranks.get(p, float("inf")))  # ValueError once word is one symbol
-                    if bigram not in self.bpe_ranks:
-                        break
-                    first, second = bigram
-                    new, i = [], 0
-                    while i < len(word):
-                        if i < len(word) - 1 and word[i] == first and word[i + 1] == second:
-                            new.append(first + second)
-                            i += 2
-                        else:
-                            new.append(word[i])
-                            i += 1
-                    word = tuple(new)
-                    pairs = self.get_pairs(word)
-                return list(word)
+    def test_the_call_runs_inside_a_task_with_its_deadline(self):
+        from src.agents.base.modules import task_envelope as tasks
+        host, _ = make_host()
+        task = host.call("evaluation", lambda a: tasks.current_task(), 0.5)
+        self.assertLessEqual(task.duration_ms, 500)
+        self.assertIsNone(tasks.current_task())
 
-        mod = types.ModuleType("src.agents.perception.modules.tokenizer")
-        mod.BytePairEncoder = BytePairEncoder
-        with mock.patch.dict(sys.modules, {"src.agents.perception.modules.tokenizer": mod}):
-            with self.assertRaises(ValueError):
-                BytePairEncoder([("a", "b"), ("ab", "</w>")]).bpe("ab")
-            done = compat.apply()
-            self.assertEqual(len(done), 1, done)
-            enc = BytePairEncoder([("a", "b"), ("ab", "</w>"), ("c", "d")])
-            self.assertEqual(enc.bpe("ab"), ["ab</w>"])          # folded into a single end-of-word symbol, as the merges say
-            self.assertEqual(enc.bpe("abcd"), ["ab", "cd"])       # unmerged tail: the sentinel is dropped as before
-            self.assertEqual(enc.bpe("x"), ["x"])
-            self.assertEqual(enc.bpe(""), ["[UNK]"])
-            self.assertEqual(compat.apply(), [])                  # idempotent
-
-    def test_healthy_or_absent_modules_are_left_alone(self):
-        from slai.bridge import compat
-
-        Own, tok, pagent, mods = self.broken_modules()
-        tok.Literal, pagent.Any = typing.Literal, Own
-        with mock.patch.dict(sys.modules, mods):
-            self.assertEqual(compat.apply(), [])
-        with mock.patch.dict(sys.modules, {k: None for k in mods}):  # not imported at all
-            self.assertEqual(compat.apply(), [])
-
-    def test_host_repairs_modules_as_each_agent_loads_and_reports_it(self):
-        Own, tok, pagent, mods = self.broken_modules()
-
-        class Factory:
-            def create(self, name, **kw):
-                return FakeSafety()
-
-        host = RealAgentHost(log=lambda m: None, enabled=("safety",))
-        host.factory = Factory()
-        with mock.patch.dict(sys.modules, mods):
-            host._load(host.slots["safety"])
-        self.assertEqual(host.slots["safety"].state, "ready")
-        self.assertEqual(len(host.compat), 2)
-        self.assertEqual(host.status()["compat"], host.compat)
-        self.assertIs(pagent.Any, Own)
+    def test_the_defects_gangup_used_to_repair_are_fixed_in_slai(self):
+        try:
+            import src.agents.base.modules.base_tokenizer as tok
+            from src.agents.perception.modules.tokenizer import BytePairEncoder
+        except ImportError as e:
+            self.skipTest(f"SLAI's own dependencies are not installed here: {e}")
+        self.assertIs(tok.Literal, typing.Literal)
+        self.assertTrue(BytePairEncoder([("a", "b"), ("ab", "</w>")], {}, "[UNK]").bpe("ab"))
+        try:
+            import src.agents.planning_agent as pa
+        except ImportError as e:
+            self.skipTest(f"planning agent not importable here: {e}")
+        from src.agents.planning import planning_types
+        self.assertIs(pa.Any, planning_types.Any)
 
 
 class WarmupAndSafetyTests(unittest.TestCase):

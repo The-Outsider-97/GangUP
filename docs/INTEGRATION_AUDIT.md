@@ -53,3 +53,11 @@ only start-up behaviour that was visible in the log was addressed (re-checking r
 ## Not verified here
 
 Real PerceptionAgent, LearningAgent, PlanningAgent, SafetyAgent, EvaluationAgent behaviour with these changes; the full import of the knowledge package; the SafetyAgent warning change; PostgreSQL; any Windows-specific behaviour (paths, console encodings, signals - on Windows the service flushes on Ctrl+C/SIGINT, SIGTERM semantics differ).
+
+## Update, December 2026
+
+* The three repairs of row 4 are fixed in SLAI; `slai/bridge/compat.py` was removed.
+* Direct calls into the agents bypassed SLAI's Governance gate and task envelope (found by installing a gate and counting: 0 authorisations in a match). Fixed in `slai/bridge/host.py` (`Governed`); tested with an emergency stop.
+* Shared Memory returns copies now. GangUP reads nothing back from it, so nothing changed.
+* Row 11: the SafetyAgent now answers `allow` (risk 0.08) for the probe's order sets instead of `block`. Its review stays advisory and runs in the background.
+* The Prediction Agent is the ninth agent. It would write a journal into the SLAI checkout; GangUP configures `journal_path: None`.

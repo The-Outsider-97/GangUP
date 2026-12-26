@@ -21,6 +21,8 @@ export interface DirectorConfig {
   mode: 'slai' | 'baseline';
   baseUrl: string;
   deadlineMs: number;
+  /** Share of a decision interval (0..1) by which this side's first decision is delayed. Two SLAI sides use 0 and 0.5: the service decides one at a time. */
+  stagger?: number;
 }
 
 export interface DirectorStats {
@@ -69,7 +71,9 @@ export class AIDirector {
   private lastRejects = new Map<string, number>();
   private finished = false;
 
-  constructor(readonly team: Team, public cfg: DirectorConfig) {}
+  constructor(readonly team: Team, public cfg: DirectorConfig) {
+    this.nextDecision = Math.round((cfg.stagger ?? 0) * DIFFICULTY[cfg.difficulty].interval);
+  }
 
   attach(m: Match): void {
     m.commandListeners.push((env, res) => {

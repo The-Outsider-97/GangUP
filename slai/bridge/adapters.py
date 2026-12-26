@@ -2,7 +2,7 @@
 
 The real agents are general frameworks; none of them knows what a "squad" or a "flank lane" is. What GangUP adds is the
 game-specific *meaning* (it builds the tactical situation, defines the legal objectives and the rules of the arena); what
-each real agent contributes is its own capability, and for five of the eight roles its answer changes the decision:
+each real agent contributes is its own capability, and for some of the nine roles its answer changes the decision:
 
   stage          real agent (src/agents)   what the real agent does for GangUP                         affects the decision
   -------------  ------------------------  ----------------------------------------------------------  --------------------
@@ -14,6 +14,8 @@ each real agent contributes is its own capability, and for five of the eight rol
                                            tactics for the current situation (TF-IDF)                     tactics are applied
   planning       PlanningAgent             HTN decomposition of every candidate squad objective against   yes - infeasible
                                            the current world state (preconditions)                        objectives are masked
+  prediction     PredictionAgent           ``predict`` (hmm): will the enemy group close, hold or         the team plan's ``wait``,
+                                           withdraw (``slai/forecast.py``)                               only while most accurate
   collaborative  CollaborativeAgent        ``coordinate_tasks`` arbitrates contested roles (supply,       yes
                                            flank lanes, escort); ``assess_risk`` vetoes reckless attacks
   safety         SafetyAgent               ``validate_action`` on the proposed order set                   verdict reported; a "block"
@@ -45,9 +47,26 @@ from ..geometry import clamp, dist
 from ..policy import TacticalDecisionPolicy
 from ..schema import episode_key
 from ..resolver import choose_lane
-from .host import RealAgentHost, StageBusy, StageTimeout, StageUnavailable
+from .host import RealAgentHost, StageBlocked, StageBusy, StageTimeout, StageUnavailable
 
-DEFAULT_BUDGET_MS = {"perception": 150, "knowledge": 80, "planning": 120, "collaborative": 250, "safety": 250}
+ASYNC_ABOVE_MS = 25.0  # a stage that only reports (perception, advisory safety) runs in the background when one call costs more than this
+DEFAULT_BUDGET_MS = {"perception": 150, "knowledge": 80, "planning": 120, "prediction": 40, "collaborative": 250, "safety": 250}
+
+
+def predictor(host: RealAgentHost, caps: dict):
+    """The Prediction Agent as ``forecast.IntentForecaster`` asks for it: request -> (distribution or None, how it went)."""
+    budget = caps.get("prediction", DEFAULT_BUDGET_MS["prediction"]) / 1000.0
+
+    def ask(request: dict) -> tuple[dict | None, str]:
+        try:
+            data = host.call("prediction", lambda agent: agent.perform_task(request), budget)["data"]
+            if not data.get("forecasts"):
+                return None, f"abstained ({str(data.get('abstention'))[:80]})"
+            return {str(k): float(v) for k, v in data["forecasts"][0]["probabilities"].items()}, "real"
+        except Exception as e:  # noqa: BLE001
+            return None, f"off ({_why(e)})"
+
+    return ask
 
 
 def _budget(host: RealAgentHost, ctx: Context, name: str, caps: dict) -> float | None:
@@ -62,7 +81,7 @@ def _mark(ctx: Context, stage: str, source: str) -> None:
 
 
 def _why(e: BaseException) -> str:
-    if isinstance(e, (StageUnavailable, StageBusy, StageTimeout)):
+    if isinstance(e, (StageUnavailable, StageBusy, StageTimeout, StageBlocked)):
         return str(e)
     return f"{type(e).__name__}: {str(e)[:160]}"
 
@@ -91,9 +110,11 @@ class RealPerception(PerceptionAgent):
     def __init__(self, host: RealAgentHost, caps: dict | None = None) -> None:
         self.host, self.caps = host, caps or {}
         self.prev: dict = {}
+        self.scene: dict = {}
         self.vocab_seeded = 0
         self.vocab_error: str | None = None
         self.steady_ms = 0.0
+        self.mode = "sync"  # "async" once warm-up has measured a call that costs a noticeable part of a decision
 
     @staticmethod
     def _bucket(v: float, edges: tuple, words: tuple) -> str:
@@ -145,11 +166,47 @@ class RealPerception(PerceptionAgent):
             self.steady_ms = (time.perf_counter() - t0) * 1000.0
         except Exception:  # noqa: BLE001 - reported through the slot (last error / trace)
             return False
+        if self.steady_ms > ASYNC_ABOVE_MS and "perception" not in self.caps:
+            self.mode = "async"
         return True
+
+    def _note(self, key: tuple, vec: list) -> float:
+        """How different this scene is from the team's previous one (0..1); each team of a match has its own history."""
+        prev, novelty = self.prev.get(key), 0.0
+        if prev and len(prev) == len(vec):
+            dot = sum(a * b for a, b in zip(prev, vec))
+            na, nb = math.sqrt(sum(a * a for a in prev)), math.sqrt(sum(b * b for b in vec))
+            novelty = clamp(1.0 - dot / (na * nb), 0.0, 1.0) if na > 0 and nb > 0 else 0.0
+        if len(self.prev) > 64:
+            self.prev.clear()
+        self.prev[key] = vec
+        return novelty
+
+    def _run_async(self, ctx: Context, text: str) -> None:
+        """The embedding feeds the scene novelty (telemetry and the learning signal), never an order: it is computed after the decision has left."""
+        key = episode_key(ctx.obs)
+
+        def job(agent: Any) -> None:
+            res = agent.perform_task({"task_type": "inference", "modality": "text", "input_data": text})
+            vec = _flatten(res["output"])
+            self.scene[key] = {"novelty": round(self._note(key, vec), 4), "dim": len(vec)}
+            while len(self.scene) > 64:
+                self.scene.pop(next(iter(self.scene)))
+
+        if not self.host.usable("perception"):
+            _mark(ctx, "perception", "lite (unavailable or circuit open)")
+            return
+        started = self.host.background("perception", job)
+        if key in self.scene:
+            ctx.flags["scene"] = self.scene[key]
+        _mark(ctx, "perception", "real (background: not part of the order)" if started or key in self.scene else "real (background: still busy with an earlier scene)")
 
     def run(self, ctx: Context) -> None:
         super().run(ctx)  # situation: parsing the authorised observation is game logic, not an agent capability
         text = self.describe(ctx.obs, ctx.situation)
+        if self.mode == "async":
+            self._run_async(ctx, text)
+            return
         caps = self.caps
         if "perception" not in caps and self.steady_ms:  # no explicit --budget: allow ~3x the measured steady-state time (within 150..400 ms)
             caps = dict(caps, perception=min(400.0, max(150.0, 3.0 * self.steady_ms)))
@@ -158,16 +215,7 @@ class RealPerception(PerceptionAgent):
             if budget is None:
                 raise StageTimeout("perception: no time left")
             vec = self.embed(text, budget)
-            key = episode_key(ctx.obs)
-            prev = self.prev.get(key)
-            novelty = 0.0
-            if prev and len(prev) == len(vec):
-                dot = sum(a * b for a, b in zip(prev, vec))
-                na, nb = math.sqrt(sum(a * a for a in prev)), math.sqrt(sum(b * b for b in vec))
-                novelty = clamp(1.0 - dot / (na * nb), 0.0, 1.0) if na > 0 and nb > 0 else 0.0
-            if len(self.prev) > 64:
-                self.prev.clear()
-            self.prev[key] = vec
+            novelty = self._note(episode_key(ctx.obs), vec)
             ctx.flags["scene"] = {"novelty": round(novelty, 4), "dim": len(vec)}
             _mark(ctx, "perception", "real")
         except Exception as e:  # noqa: BLE001 - enrichment is optional; the situation above is already complete
@@ -679,7 +727,9 @@ class RealSafety(SafetyAgent):
         limit = self.caps.get("safety", DEFAULT_BUDGET_MS["safety"])
         # A review that takes longer than a decision may wait cannot gate that decision. It then runs in the background and its
         # verdict applies, from the cache, to every later decision with the same order shape.
-        self.mode = "async" if times[1] > 0.6 * limit else "sync"
+        # An advisory verdict changes no order, so a decision never waits for one that takes noticeable time.
+        slow = times[1] > 0.6 * limit or (not self.enforcing and times[1] > ASYNC_ABOVE_MS and "safety" not in self.caps)
+        self.mode = "async" if slow else "sync"
         return self.warm_ms
 
     @staticmethod

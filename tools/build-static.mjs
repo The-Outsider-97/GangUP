@@ -11,7 +11,9 @@ if (!existsSync(join(dist, 'js', 'client', 'main.js'))) {
   process.exit(1);
 }
 mkdirSync(dist, { recursive: true });
-for (const f of ['index.html', 'styles.css']) copyFileSync(join(root, 'src', 'client', f), join(dist, f));
+for (const f of ['index.html', 'styles.css', 'phone.html', 'phone.css']) copyFileSync(join(root, 'src', 'client', f), join(dist, f));
+// the 3D models (see tools/models_to_web.py)
+cpSync(join(root, 'assets', 'models', 'web'), join(dist, 'assets', 'models'), { recursive: true });
 // sound files (see assets/audio/README.md): manifest first, then copy the folder next to the game
 const audio = await buildManifest();
 cpSync(AUDIO_DIR, join(dist, 'assets', 'audio'), { recursive: true, filter: (f) => !/\.md$/i.test(f) });

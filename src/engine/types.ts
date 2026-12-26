@@ -72,6 +72,11 @@ export interface Actor {
   // controller outputs (intents)
   throttle: number; // -1..1 (negative = backward)
   turn: number; // -1..1 (negative = counter-clockwise)
+  sprint: boolean; // the Main only: it wants to sprint
+  running: boolean; // it does
+  /** breath left, in thirds of a tick: a sprint uses three each tick, rest gives one back */
+  breath: number;
+  winded: boolean; // out of breath: no sprint until all of it is back
   wantFire: boolean;
   wantSwipe: boolean;
   wantThrust: boolean;
@@ -157,6 +162,8 @@ export interface TeamState {
   surrendered: boolean;
   humanControlled: boolean;
   controls: { throttle: number; turn: number };
+  /** the player holds Shift */
+  sprint: boolean;
   waves: WaveReport[];
   aiGeneration: number;
   soldiersSpawned: number;

@@ -1,5 +1,5 @@
-import { LAST_STAND, MAIN, STREAK, SQUAD, SUPPLY, SWORD, WAVE, ticksToSec } from '../engine/constants.js';
-import { streakActive, waveBase, livingSoldiers } from '../engine/economy.js';
+import { LAST_STAND, PHASES, SPRINT, STREAK, SUPPLY, SWORD, WAVE, ticksToSec } from '../engine/constants.js';
+import { streakActive, streakKills, waveSum, livingSoldiers } from '../engine/economy.js';
 import type { Match } from '../engine/match.js';
 import { livingMembers } from '../engine/squads.js';
 import type { Team, WaveReport } from '../engine/types.js';
@@ -49,6 +49,8 @@ export interface HudModel {
     strain: number;
     strainMax: number;
     overloadLeft: number;
+    /** seconds of sprint left; out of breath: seconds until it can sprint again */
+    sprint: { running: boolean; left: number; rest: number };
   };
   stance: 'defensive' | 'offensive';
   soldiers: number;
@@ -56,6 +58,8 @@ export interface HudModel {
   enemyMain: { hp: number; shield: number } | null;
   nextWave: number;
   nextWaveBase: number;
+  /** soldiers the next wave would bring as far as the team itself can know: with its own streak and the limit, without the enemy's streak */
+  nextWaveOwn: number;
   supplyIn: number;
   pickupOnMap: boolean;
   streak: {
@@ -73,8 +77,8 @@ export interface HudModel {
   lastWave: WaveLine[]; // newest first, own team
 }
 
-function phaseOf(t: number): HudModel['phase'] {
-  return t < 120 ? 'Early' : t < 300 ? 'Middle' : 'Late';
+export function phaseOf(tick: number): HudModel['phase'] {
+  return tick < PHASES.earlyEnd ? 'Early' : tick < PHASES.middleEnd ? 'Middle' : 'Late';
 }
 
 function describeTarget(m: Match, team: Team, kind: string, id: number): string {
@@ -97,10 +101,10 @@ export function buildHudModel(m: Match, team: Team): HudModel {
 
   const shieldBonus = streakActive(m, team) ? STREAK.shieldBonus : 0;
   const nextWave = ticksToSec(WAVE.interval - (tick % WAVE.interval));
-  const curBase = main.alive ? waveBase((100 * main.hp) / main.hpMax) : 0;
+  const wave = waveSum(m, team), own = waveSum(m, team, false);
   const nextSupply = ticksToSec(SUPPLY.interval - (tick % SUPPLY.interval));
 
-  const win = ts.streak.kills.filter((k) => tick - k < STREAK.window);
+  const win = streakKills(m, team);
   const sActive = streakActive(m, team);
   const eActive = streakActive(m, (1 - team) as Team);
 
@@ -156,7 +160,7 @@ export function buildHudModel(m: Match, team: Team): HudModel {
 
   return {
     time: t,
-    phase: phaseOf(t),
+    phase: phaseOf(tick),
     main: {
       alive: main.alive,
       hp: main.hp,
@@ -171,13 +175,15 @@ export function buildHudModel(m: Match, team: Team): HudModel {
       strain: main.strain,
       strainMax: SWORD.strainMax,
       overloadLeft: main.overloadEnd >= 0 && tick < main.overloadEnd ? ticksToSec(main.overloadEnd - tick) : 0,
+      sprint: { running: main.running, left: main.winded ? 0 : ticksToSec(main.breath) / (SPRINT.cooldown / SPRINT.duration), rest: main.winded ? ticksToSec(SPRINT.cooldown - main.breath) : 0 },
     },
     stance: ts.stance,
     soldiers: livingSoldiers(m, team),
     enemySoldiersVisible: visSoldiers,
     enemyMain: enemyMainVisible ? { hp: enemyMainActor.hp, shield: enemyMainActor.shield } : null,
     nextWave,
-    nextWaveBase: curBase,
+    nextWaveBase: wave.base,
+    nextWaveOwn: Math.min(own.adjusted, own.room),
     supplyIn: m.pickup ? 0 : nextSupply,
     pickupOnMap: !!m.pickup,
     streak: {
@@ -203,5 +209,3 @@ export function formatWaveArithmetic(w: WaveLine): string {
   const cap = w.capacityRoom < adj ? `capacity room ${w.capacityRoom}` : 'capacity ok';
   return `Base ${w.base} ${w.ownBonus ? '+ streak 1 ' : ''}${w.enemyPenalty ? '− enemy streak 1 ' : ''}= ${adj}; ${cap}; received ${w.spawned}`;
 }
-
-export const HUD_CONSTANTS = { mainHp: MAIN.hp, squadSlots: SQUAD.slots };

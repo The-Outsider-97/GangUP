@@ -8,6 +8,15 @@ from __future__ import annotations
 from .geometry import dist
 
 
+# When the scripted Main also fetches the crate for what it gives besides ammunition; the same numbers as FETCH in src/ai/scripted.ts.
+FETCH_HEALTH, FETCH_SOLDIERS = 0.7, 15
+
+
+def crate_wanted(obs: dict, sit: dict, health: float, soldiers: float) -> bool:
+    """Whether the Main is hurt enough, or its team small enough, to fetch the crate for health and soldiers. Only where the rules give them (``resources.crate``)."""
+    return bool(sit["pickup"] and obs["resources"].get("crate") and (sit["hp_frac"] < health or sit["own_n"] < soldiers))
+
+
 def scripted_stance(sit: dict) -> str:
     return "defensive" if sit["danger"] or sit["own_n"] < 5 else "offensive"
 
@@ -44,7 +53,7 @@ def scripted_main_objective(obs: dict, sit: dict) -> str:
         return "Engage"
     if focus and dist(focus, me) <= 16 and (focus.get("kind") != "main" or duel_ok):
         return "Engage"
-    if sit["pickup"] and me["ammo"] < 25 and dist(sit["pickup"], me) < 40:
+    if sit["pickup"] and (me["ammo"] < 25 or crate_wanted(obs, sit, FETCH_HEALTH, FETCH_SOLDIERS)) and dist(sit["pickup"], me) < 40:
         return "Resupply"
     if obs["squads"][0]["members"] and obs["squads"][0]["centroid"]:
         return "MoveTo"

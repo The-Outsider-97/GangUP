@@ -1,5 +1,5 @@
-import { DOCTRINE, FORMATION_SPACING, SQUAD, STREAK, SUPPLY, VISION, WAVE, ticksToSec } from '../engine/constants.js';
-import { streakActive, waveBase } from '../engine/economy.js';
+import { DOCTRINE, FORMATION_SPACING, SQUAD, SUPPLY, VISION, WAVE, ticksToSec } from '../engine/constants.js';
+import { streakActive, streakKills, waveSum } from '../engine/economy.js';
 import { livingMembers, squadCentroid } from '../engine/squads.js';
 import type { Match } from '../engine/match.js';
 import type { Team } from '../engine/types.js';
@@ -84,7 +84,7 @@ export function buildObservation(m: Match, team: Team, difficulty: Difficulty, d
         active: streakActive(m, team),
         remaining: st.active ? ticksToSec(Math.max(0, st.activeUntil - m.tick)) : 0,
         cooldown: st.cooldownUntil >= 0 ? ticksToSec(Math.max(0, st.cooldownUntil - m.tick)) : 0,
-        killsInWindow: st.kills.filter((k) => m.tick - k <= STREAK.window).length,
+        killsInWindow: streakKills(m, team).length,
       },
     },
     squads,
@@ -102,7 +102,8 @@ export function buildObservation(m: Match, team: Team, difficulty: Difficulty, d
       pickup: m.pickup ? { x: m.pickup.x, y: m.pickup.y } : null,
       nextPickupIn: ticksToSec(nextPickup),
       nextWaveIn: ticksToSec(nextWave),
-      waveBase: main.alive ? waveBase((100 * main.hp) / main.hpMax) : 0,
+      waveBase: waveSum(m, team).base,
+      ...(m.rules >= 3 ? { crate: { soldiers: [...SUPPLY.soldiers] as [number, number], restore: [...SUPPLY.restore] as [number, number] } } : {}),
     },
     legal: {
       stances: ['defensive', 'offensive'],

@@ -23,9 +23,9 @@ from typing import Any, Callable
 
 import traceback
 
-from . import compat, locate
+from . import locate
 
-STAGES = ("perception", "learning", "knowledge", "planning", "collaborative", "safety", "evaluation", "observability")
+STAGES = ("perception", "learning", "knowledge", "planning", "prediction", "collaborative", "safety", "evaluation", "observability")
 
 
 class StageUnavailable(RuntimeError):
@@ -38,6 +38,50 @@ class StageBusy(RuntimeError):
 
 class StageTimeout(TimeoutError):
     """The call did not finish within its budget."""
+
+
+class StageBlocked(PermissionError):
+    """SLAI's Governance or its task rules refused the call. Reported as such; never worked around."""
+
+
+class Governed:
+    """Runs a direct call into an agent under the same two guards as SLAI's own ``BaseAgent.execute``: the task scope (deadline, trace, loop and depth limits) and
+    the Governance gate.
+
+    GangUP asks the agents for single capabilities (one decomposition, one assignment), not ``execute``; without this those calls would pass the gate by, and an
+    emergency stop would not stop them. The gate records every authorisation durably, so an agent is authorised anew at most every ``EVERY_S`` seconds: a stop takes
+    effect within that time."""
+
+    EVERY_S = 5.0
+
+    def __init__(self, application: str) -> None:
+        self.application = application
+        self._until: dict[str, float] = {}
+        self.authorised = self.blocked = 0
+
+    def run(self, key: str, agent: Any, fn: Callable[[Any], Any], budget_s: float | None) -> Any:
+        try:
+            from src.agents.base.modules import task_envelope as tasks  # type: ignore
+            from src.agents.governance.agent_gate import governed_execution  # type: ignore
+        except ImportError:  # no SLAI checkout (tests with stand-in agents) or one without these guards: there is nothing to ask
+            return fn(agent)
+        name, capability = str(getattr(agent, "name", "") or key), f"{self.application}.{key}"
+        request = {"task_type": capability}
+        envelope = tasks.new_envelope(tasks.agent_key(name), capability, caller=self.application,
+                                      deadline_at=None if budget_s is None else time.time() + budget_s)
+        try:
+            with tasks.task_scope(name, request, envelope):
+                if time.monotonic() < self._until.get(key, 0.0):
+                    return fn(agent)
+                with governed_execution(name, request):
+                    self.authorised += 1
+                    self._until[key] = time.monotonic() + self.EVERY_S
+                    return fn(agent)
+        except PermissionError as e:  # GovernanceDenied and every refusal of the task rules
+            self._until.pop(key, None)
+            self.blocked += 1
+            rules = getattr(getattr(e, "decision", None), "blocking_rules", ())
+            raise StageBlocked("blocked by Governance (" + ", ".join(r.rule_id for r in rules) + ")" if rules else f"refused: {getattr(e, 'code', type(e).__name__)}: {str(e)[:120]}") from e
 
 
 class Slot:
@@ -101,7 +145,7 @@ class RealAgentHost:
         self.started = False
         self.fatal: str | None = None
         self.dropped_background = 0
-        self.compat: list[str] = []  # repairs applied to defective SLAI modules (see compat.py)
+        self.governed = Governed("gangup")
 
     # ------------------------------------------------------------------ start-up
     def start(self) -> "RealAgentHost":
@@ -159,9 +203,6 @@ class RealAgentHost:
             if slot.instance is None:
                 raise RuntimeError("AgentFactory returned None")
             slot.cls = type(slot.instance).__name__
-            for msg in compat.apply():  # modules are loaded now: repair known defects before the first call
-                self.compat.append(msg)
-                self.log(f"  compat: {msg}")
             slot.state = "ready"
             self.log(f"  ok   {slot.name:<13} {slot.cls} ({(time.perf_counter() - t0):.1f}s)")
         except Exception as e:  # noqa: BLE001
@@ -212,7 +253,7 @@ class RealAgentHost:
         t0 = time.perf_counter()
         s.calls += 1
         try:
-            fut: Future = self.executor.submit(self._run, s, fn)
+            fut: Future = self.executor.submit(self._run, s, fn, budget_s)
         except Exception:  # pragma: no cover - executor shut down
             s.run_lock.release()
             raise
@@ -235,9 +276,9 @@ class RealAgentHost:
         s.lat.append((time.perf_counter() - t0) * 1000.0)
         return out
 
-    def _run(self, s: Slot, fn: Callable[[Any], Any]) -> Any:
+    def _run(self, s: Slot, fn: Callable[[Any], Any], budget_s: float | None) -> Any:
         try:
-            return fn(s.instance)
+            return self.governed.run(s.name, s.instance, fn, budget_s)
         except Exception as e:  # noqa: BLE001 - also reaches calls abandoned after a timeout, whose future nobody reads any more
             s.last_trace = "".join(traceback.format_exception(type(e), e, e.__traceback__))[-2500:]
             raise
@@ -255,7 +296,7 @@ class RealAgentHost:
         def job() -> None:
             t0 = time.perf_counter()
             try:
-                fn(s.instance)
+                self.governed.run(s.name, s.instance, fn, None)
                 s.consecutive = 0
                 s.ok += 1
                 s.lat.append((time.perf_counter() - t0) * 1000.0)
@@ -278,7 +319,7 @@ class RealAgentHost:
     def status(self) -> dict:
         return {
             "root": self.root, "fatal": self.fatal, "ready": self.ready_count(), "total": len(self.enabled),
-            "droppedBackground": self.dropped_background, "compat": list(self.compat),
+            "droppedBackground": self.dropped_background, "governance": {"authorised": self.governed.authorised, "blocked": self.governed.blocked},
             "agents": {n: s.view() for n, s in self.slots.items()},
         }
 

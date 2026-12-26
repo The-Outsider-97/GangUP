@@ -5,6 +5,9 @@ import { LAST_STAND, SWORD } from '../../engine/constants.js';
  *
  * The same hidden-information rule as the renderer applies: an enemy is only heard (gunfire, deaths, overloads) while the player's
  * team can see it. The one exception is damage the player suffers, which is always audible.
+ *
+ * A spectator hears what the followed team would (`MatchView`). With both teams followed nobody is "me": shots and deaths of either side are heard
+ * from the centre of the map, and the cues about "your" Main are silent.
  */
 const LOW_HP = 20;
 const CRITICAL_HP = 10;
@@ -15,19 +18,20 @@ const HUMAN_ORDER = new Set(['SquadMove', 'SquadFollow', 'SquadHold', 'SquadDoct
 const SQUAD_EDIT = new Set(['CreateSquad', 'DisbandSquad', 'AddToSquad', 'RemoveFromSquad']);
 export class GameAudio {
     m;
-    team;
+    view;
     audio;
     dead = false;
     paused = false;
     started = false;
     first = { enemy: false, enemyMain: false };
     prev = { hp: 100, shield: 1, mode: 'rifle', reloading: false, mag: 99, strain: 0, overloaded: false, lowArmed: true, critArmed: true, strainArmed: true, lastStandTick: -1, lastStand: false };
-    constructor(m, team, audio) {
+    constructor(m, view, audio) {
         this.m = m;
-        this.team = team;
+        this.view = view;
         this.audio = audio;
-        m.listeners.push((e) => { if (!this.dead)
-            this.onEvent(e); });
+        view.onChange(() => this.followed());
+        m.listeners.push((e) => { const known = this.dead ? null : view.event(e); if (known)
+            this.onEvent(known); });
         m.commandListeners.push((env, res) => { if (!this.dead)
             this.onCommand(env, res); });
     }
@@ -35,21 +39,31 @@ export class GameAudio {
         this.audio.play(id, o);
     }
     // ------------------------------------------------------------------ helpers
-    get main() { return this.m.mainOf(this.team); }
-    seen(id) {
-        const a = this.m.actors.get(id);
-        return !!a && (a.team === this.team || this.m.teams[this.team].teamVisible.has(id));
+    /** The Main heard from: the followed team's, or null when both teams are followed. */
+    get main() { return this.view.single === null ? null : this.m.mainOf(this.view.single); }
+    /** Another team is followed: its present state is the starting point, not a change to be announced. */
+    followed() {
+        this.audio.setLoop('heartbeat', false);
+        this.audio.setLoop('heartbeat_fast', false);
+        const me = this.main;
+        if (!me)
+            return;
+        this.prev = { hp: me.hp, shield: me.shield, mode: me.mode, reloading: me.reloadEnd >= 0, mag: me.mag, strain: me.strain, overloaded: me.overloadEnd >= 0, lowArmed: me.hp >= LOW_HP,
+            critArmed: me.hp >= CRITICAL_HP, strainArmed: me.strain < STRAIN_WARN, lastStandTick: -1, lastStand: this.m.teams[me.team].collapseStart >= 0 };
+        this.first = { enemy: true, enemyMain: true };
     }
+    seen(id) { return this.view.sees(id); }
+    mine(team) { return this.view.follows(team); }
     /** Stereo position and distance falloff of a world point relative to the player's Main. */
     at(x, y, floor = 0.25) {
-        const me = this.main;
+        const me = this.main ?? { x: this.m.arena.width / 2, y: this.m.arena.height / 2 };
         const dx = x - me.x, dy = y - me.y;
         return { pan: Math.max(-1, Math.min(1, dx / 35)) * 0.8, volume: Math.max(floor, Math.min(1, 1 - Math.hypot(dx, dy) / 80)) };
     }
     // ------------------------------------------------------------------ engine events
     onEvent(e) {
         const A = (id) => this.m.actors.get(id);
-        const me = this.main;
+        const me = this.main ?? { id: -1 };
         switch (e.type) {
             case 'shot': {
                 const shooter = A(e.actor);
@@ -57,7 +71,7 @@ export class GameAudio {
                     return;
                 const victim = e.victim !== undefined ? A(e.victim) : undefined;
                 const mine = shooter.id === me.id;
-                const ally = !mine && shooter.team === this.team;
+                const ally = !mine && this.mine(shooter.team);
                 const shooterKnown = this.seen(e.actor);
                 if (mine)
                     this.play('shoot_main');
@@ -77,7 +91,7 @@ export class GameAudio {
                 else if (e.result === 'body') {
                     if (victim.id === me.id)
                         this.play('got_shot');
-                    else if (victim.team === this.team)
+                    else if (this.mine(victim.team))
                         this.play('ally_hurt', this.at(victim.x, victim.y));
                     else if (mine)
                         this.play('hit_landed');
@@ -127,8 +141,8 @@ export class GameAudio {
                 if (!v)
                     return;
                 if (v.kind === 'main')
-                    this.play(v.team === this.team ? 'main_down_own' : 'main_down_enemy');
-                else if (v.team === this.team)
+                    this.play(this.mine(v.team) && !this.view.both ? 'main_down_own' : 'main_down_enemy');
+                else if (this.mine(v.team))
                     this.play('soldier_down_ally', this.at(v.x, v.y));
                 else if (this.seen(v.id))
                     this.play('soldier_down_enemy', this.at(v.x, v.y));
@@ -145,33 +159,34 @@ export class GameAudio {
                     this.play('reload_finish');
                 break;
             case 'wave':
-                if (e.team === this.team && e.spawned > 0)
+                if (this.mine(e.team) && e.spawned > 0)
                     this.play('wave_arrival');
                 break;
             case 'pickupSpawn':
                 this.play('supply_spawn');
                 break;
             case 'pickupTaken':
-                this.play(e.team === this.team ? 'supply_taken' : 'supply_taken_enemy');
+                this.play(this.mine(e.team) ? 'supply_taken' : 'supply_taken_enemy');
                 break;
             case 'streakStart':
-                this.play(e.team === this.team ? 'streak_start' : 'streak_enemy_start');
+                this.play(this.mine(e.team) ? 'streak_start' : 'streak_enemy_start');
                 break;
             case 'streakEnd':
-                this.play(e.team === this.team ? 'streak_end' : 'streak_enemy_end');
+                this.play(this.mine(e.team) ? 'streak_end' : 'streak_enemy_end');
                 break;
             case 'stance':
-                if (e.team === this.team)
+                if (this.mine(e.team) && !this.view.both)
                     this.play('stance_switch');
                 break;
             case 'end': {
                 this.audio.setLoop('heartbeat', false);
                 this.audio.setLoop('heartbeat_fast', false);
                 this.audio.setMusic(null);
-                const surrendered = this.m.teams[this.team].surrendered;
+                const own = this.view.single;
+                const surrendered = own !== null && this.m.teams[own].surrendered;
                 if (e.winner === null || e.winner === undefined)
                     this.play('draw');
-                else if (e.winner === this.team)
+                else if (own === null || e.winner === own)
                     this.play('win');
                 else if (!surrendered)
                     this.play('lose'); // the surrender cue already played when the button was pressed
@@ -183,7 +198,7 @@ export class GameAudio {
     }
     /** Accepted / rejected orders of the human player. */
     onCommand(env, res) {
-        if (env.source !== 'human' || env.team !== this.team)
+        if (env.source !== 'human' || env.team !== this.view.player)
             return;
         if (!res.ok) {
             this.play('order_denied');
@@ -199,14 +214,14 @@ export class GameAudio {
     update() {
         if (this.dead || this.m.result.over)
             return;
-        const m = this.m, me = this.main, ts = m.teams[this.team];
         if (!this.started) {
             this.started = true;
             this.play('match_start');
         }
-        const p = this.prev;
-        if (this.paused)
+        const m = this.m, me = this.main;
+        if (this.paused || me === null)
             return;
+        const p = this.prev, ts = m.teams[me.team];
         if (me.alive) {
             // health thresholds
             if (me.hp < LOW_HP && p.hp >= LOW_HP && p.lowArmed) {
@@ -265,7 +280,7 @@ export class GameAudio {
         if (!this.first.enemy || !this.first.enemyMain) {
             for (const id of ts.teamVisible) {
                 const a = m.actors.get(id);
-                if (!a || a.team === this.team)
+                if (!a || a.team === me.team)
                     continue;
                 if (!this.first.enemy) {
                     this.first.enemy = true;

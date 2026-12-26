@@ -62,7 +62,9 @@ export interface Observation {
     enemyStreakActive: boolean;
   };
   terrain: { width: number; height: number; obstacles: Rect[]; supply: { x: number; y: number }; zone: Rect; enemyZone: Rect };
-  resources: { pickup: { x: number; y: number } | null; nextPickupIn: number; nextWaveIn: number; waveBase: number };
+  resources: { pickup: { x: number; y: number } | null; nextPickupIn: number; nextWaveIn: number; waveBase: number;
+    /** what the crate gives besides ammunition: soldiers and the share of full health and shield, each from - to. Missing where the rules give ammunition only a value (versions 1 and 2) */
+    crate?: { soldiers: [number, number]; restore: [number, number] } };
   legal: {
     stances: string[];
     doctrines: string[];

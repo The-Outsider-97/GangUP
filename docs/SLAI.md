@@ -22,7 +22,7 @@ with *commands* that the TypeScript engine validates exactly like human input.
 
 ## Real SLAI agents (`slai/bridge`)
 
-`python -m slai.server` builds the eight agents through SLAI's own `AgentFactory` (`slai/bridge/host.py`) and routes every stage of a
+`python -m slai.server` builds the nine agents through SLAI's own `AgentFactory` (`slai/bridge/host.py`) and routes every stage of a
 decision through them (`slai/bridge/adapters.py`). The real agents are general frameworks: none of them knows what a squad or a flank lane is.
 GangUP therefore supplies the game-specific meaning (the situation from the authorised observation, the legal objectives, the arena rules, the
 policy) and each real agent contributes its own capability:
@@ -33,6 +33,7 @@ policy) and each real agent contributes its own capability:
 | Learning | `LearningAgent` | `perform_task(observe, LearningSignal)`: a performance signal every 16 decisions (background), an outcome signal at match end (awaited briefly, then retried until acknowledged) | Telemetry + the agent's persistent signal store. The GangUP-specific bias learning (`adaptive.json`) stays in GangUP |
 | Knowledge | SLAI's authorised knowledge store (`assurance.KnowledgeRepository` + `ScopedLexicalRetriever`) | Each validated tactic is a `kind="tactic"` record in project scope `gangup` (immutable revisions, seeded idempotently); `search(tags)` per decision with `project_id="gangup"` | **Yes**: only retrieved tactics are applied (a tactic that is applicable but not retrieved is counted in `/v1/stats`) |
 | Planning | `PlanningAgent` | HTN: every candidate squad objective is a `Task` (abstract → primitive steps with preconditions over world-state facts); `decompose_task` per decision | **Yes**: infeasible objectives are masked before the policy chooses |
+| Prediction | `PredictionAgent` | `predict` (hidden Markov model) of what the visible enemy group does next: close on our Main, hold, withdraw (`slai/forecast.py`); scored against a frequency count and the last movement on the same moments | Advisory: shown in `meta.plan.forecast`; it may delay an assault through the plan parameter `wait`, which is 0 because that added no strength |
 | Collaborative | `CollaborativeAgent` | `coordinate_tasks` arbitrates contested roles (supply, flank lanes, escort; squads are the agents, distance rank is their load); `assess_risk` second-guesses attacks | **Yes** (see the note on the risk floor) |
 | Safety | `SafetyAgent` | `validate_action` on the proposed order set after the game-rule legality check | Advisory by default (verdict reported in `meta.safetyVerdict`); with `--safety-enforce` a `block` holds fire (orders other than squad bookkeeping/stance are dropped) and five blocks in a row switch it back to advisory |
 | Evaluation | `EvaluationAgent` | `predict(...)` health forecast from decision metrics every 60 decisions (background) | Telemetry (`/v1/stats`) |
@@ -40,8 +41,8 @@ policy) and each real agent contributes its own capability:
 
 Operational rules: every real call is time-boxed (defaults: perception 150, knowledge 80, planning 120, collaborative 250, safety 250 ms; `--budget`),
 serialised per agent, and circuit-broken (3 consecutive failures/timeouts → bypassed for 15 s, doubling to 4 min, then re-probed). A bypassed stage runs
-the built-in fallback and is reported in `meta.stages` of every response, in the menu (`real SLAI agents n/8`) and in `/v1/stats` (`realAgents`, `realUse`).
-`--strict-agents` refuses to start unless all eight load. `python -m slai.bridge` loads the agents, runs probe decisions and prints, per agent, whether it
+the built-in fallback and is reported in `meta.stages` of every response, in the menu (`real SLAI agents n/9`) and in `/v1/stats` (`realAgents`, `realUse`).
+`--strict-agents` refuses to start unless all nine load. `python -m slai.bridge` loads the agents, runs probe decisions and prints, per agent, whether it
 loaded, how many calls were served for real, latency and the last error.
 
 Notes from integrating them:
@@ -74,22 +75,40 @@ Notes from integrating them:
   public `add_tokens` at warm-up, so the embedding does not depend on whether the tokenizer's BPE files are present.
 * **State ladder.** `python -m slai.bridge` and `/v1/stats → ladder` report, per agent and as separate facts: initialized → healthy → called → executed → contributed → persisted. A loaded agent that was never called, or one that
   answered but only feeds telemetry, never shows `contributed`; the knowledge row describes the repository (the instance's own call count is `agentInstanceCalled`).
-* **Defects in the SLAI checkout** (`slai/bridge/compat.py`). Three bugs make a real agent fail on every call; GangUP repairs the *loaded modules in memory* (nothing on
-  disk is touched), logs `compat: ...` and lists them in `/v1/health`. A repair is skipped when the defect is gone, so fixing SLAI upstream is safe.
-  1. `src/agents/base/modules/base_tokenizer.py` uses `Literal` (lines ≈ 397, 678) without importing it → `NameError` in every `PerceptionAgent` text inference.
-     Upstream fix: add `Literal` to its `from typing import ...` line.
-  2. `src/agents/planning_agent.py` imports SLAI's own `Any`, then `from .planning.utils.planning_errors import *` (no `__all__`, does `from typing import Any`)
-     replaces it with `typing.Any` → `TypeError: typing.Any cannot be used with isinstance()` in every `decompose_task`. Upstream fix: re-import `Any`
-     after the star imports, or give `planning_errors` an `__all__`.
-  3. `src/agents/perception/modules/tokenizer.py`: `BytePairEncoder.bpe` loops `min(pairs, ...)` with no guard for a word the merges folded into a single symbol →
-     `ValueError: min() iterable argument is empty` for any text containing such a word. Upstream fix: `while len(word) > 1:` around the merge loop.
-  All three are fixed in the SLAI change that accompanies this one (with regression tests in `tests/test_gangup_integration_regressions.py`); the in-memory repairs stay as a no-op safety net and
-  can be deleted once that SLAI version is the minimum supported one.
+* **No repairs are applied to SLAI any more.** The three defects GangUP used to repair in memory (`Literal` in `base_tokenizer.py`, the shadowed `Any` in `planning_agent.py`, the endless merge loop
+  in the BPE tokenizer) are fixed in SLAI; `slai/bridge/compat.py` is gone and `GovernedCallTests` fails if one of them comes back.
+* **Governance and task rules hold for direct calls.** GangUP asks agents for single capabilities (`decompose_task`, `coordinate_tasks` ...), not `execute`, and those calls used to pass SLAI's
+  Governance gate and task envelope by: an emergency stop did not stop them. `host.Governed` now runs every call inside a task scope (deadline, trace) and the gate. The gate writes each authorisation
+  durably (about 1.5 ms, 47 ms at worst), so an agent is authorised anew every 5 s: a stop takes effect within that time. A refused stage reports `lite (blocked by Governance (GOV-...))`.
+* **What only reports does not cost a decision time.** Perception (about 120 ms on the measuring machine, telemetry only) and the advisory safety review (about 100 ms) run in the background when
+  warm-up measures more than 25 ms for them.
 * **Messages that are correct and stay.** `Skipping TRL checkpoint: factory environment has state_dim=4 action_dim=2; expected 5 and 4` is SLAI refusing to load the scheduling TRL checkpoint into an
   environment of a different shape (the one the LearningAgent was built with; the checkpoint wants 5 state / 4 action dimensions); GangUP only sends it observe signals and never uses its RL sub-agents and incompatible weights are not loaded - leave it. `Adaptive email/url model uses an
   incompatible persistence schema ... deterministic degraded mode` is the SafetyAgent rejecting two legacy phishing-model files that predate the signed `safety_neural_network.model.v3`
   format; they are not migrated (re-signing weights of unknown provenance would launder them) - retrain and re-save them with the current `NeuralNetwork`, or set `model_loading.fail_closed_on_schema_mismatch`.
   The EvaluationAgent's PostgreSQL issue tracker is optional: without a server it retries 3 times (1 s + 2 s) and keeps issues in memory; set `evaluation_agent.issue_database_retries: 1` (or give it a database) in SLAI's own configuration.
+
+## The team plan (`slai/plan.py`, `slai/inference.py`, `slai/data/plan.json`)
+
+The policy picks an objective for each squad, anew at every decision; nothing in it makes the squads act together. The plan holds one goal for the team over many decisions:
+
+| Goal | What it orders | Ends when |
+|---|---|---|
+| `hold` | every squad around the Main, the Main on its ground | the team has `go_n` soldiers |
+| `assault` | all squads but the smallest go out as one body, same target | the force is below `stop_n`, the Main is in danger, or the enemy Main comes into reach |
+| `strike` | everything on the enemy Main | it is out of reach again |
+| `recall` | back to the Main | the force is home, or strong enough again |
+
+`meta.plan` reports goal, steps, reason, number of changes, what reasoning concluded and the forecast. Orders pass the same resolver, safety check and engine validation as all others; the Main's own
+rules (engage, retreat, resupply) hold as soon as an enemy is within 16 m. A plan file is used only while it says `"promoted": true`. `--no-plan` gives the player before the plan.
+Reasoning (`raid_n`), prediction (`wait`) and adaptation (`lesson`) can each change the plan through one parameter. All three are 0 as shipped: see *What each stage adds* in
+[LEARNING_EVALUATION.md](LEARNING_EVALUATION.md).
+
+## SLAI v SLAI
+
+Both teams use one service and share nothing in it: plan, forecast, opponent model, evaluation and learning episode are keyed `episode:team`. The service answers one decision at a time, so the second
+side asks half an interval after the first, and the time a request waits is taken off its budget. `/v1/stats -> sides` has decisions, fallbacks, missed deadlines, latency and queueing per team. Such a
+match says nothing about an opponent, so it leaves the persistent opponent biases (`adaptive.json`) alone.
 
 ## Episodes and learning guarantees
 
@@ -168,6 +187,8 @@ Shipped weights: 60 matches (48 train / 12 hold-out seeds), 26 192 squad and 22 
 51.5 % squad, 57.4 % Main, so the model genuinely reproduces the labeller rather than a prior).
 
 ## Honest evaluation
+
+*This section is about the squad policy on its own (`--no-plan`). The player with the team plan is measured in [LEARNING_EVALUATION.md](LEARNING_EVALUATION.md).*
 
 Paired SLAI-vs-baseline matches (seeds 500–519, each seed played from both sides, hard difficulty): **SLAI 20 wins, 18 losses, 2 timeouts**.
 The policy is therefore *as strong as* the scripted baseline it imitates, not stronger. Because imitation targets the scripted labeller, high accuracy

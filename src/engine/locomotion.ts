@@ -1,4 +1,4 @@
-import { MAIN, SOLDIER } from './constants.js';
+import { MAIN, SOLDIER, VISION } from './constants.js';
 import { angleDiff, clamp, nearestObstacle, rayCircle } from './geom.js';
 import type { Match } from './match.js';
 import type { Actor } from './types.js';
@@ -83,7 +83,7 @@ export function laneState(m: Match, s: Actor, t: Actor): Lane {
   const dT = Math.max(0, Math.hypot(t.x - ox, t.y - oy));
   const reach = Math.max(0, dT - t.radius);
   const tObs = nearestObstacle(m.arena.obstacles, ox, oy, dx, dy, dT);
-  if (tObs !== null && tObs < reach + 0.001) return 'cover';
+  if (tObs !== null && tObs < reach + VISION.tieEpsilon) return 'cover';
   for (const o of m.live) {
     if (o === s || o === t || !o.alive || o.team !== s.team) continue;
     const tt = rayCircle(ox, oy, dx, dy, o.x, o.y, o.radius, dT);

@@ -1,23 +1,51 @@
 import { ARENA } from './constants.js';
 import { circleRectPush, pointInRect } from './geom.js';
 const mirror = (r) => ({ x0: ARENA.width - r.x1, y0: r.y0, x1: ARENA.width - r.x0, y1: r.y1 });
-/** The v0.3 prototype arena: a mirrored map with a central obstructed region that allows
- *  flanking along both lateral lanes (GDD Figure 1) and one central supply point. */
-export function makeArena() {
-    const half = [
-        { x0: 16, y0: 27, x1: 18, y1: 33 }, // base guard cover
-        { x0: 22, y0: 10, x1: 26, y1: 14 }, // north flank pillar
-        { x0: 22, y0: 46, x1: 26, y1: 50 }, // south flank pillar
-        { x0: 30, y0: 24, x1: 33, y1: 36 }, // mid-field wall
-        { x0: 38, y0: 6, x1: 41, y1: 16 }, // north approach wall
-        { x0: 38, y0: 44, x1: 41, y1: 54 }, // south approach wall
-    ];
-    const centre = [
-        { x0: 44, y0: 12, x1: 56, y1: 21 }, // central north block
-        { x0: 44, y0: 39, x1: 56, y1: 48 }, // central south block
-    ];
-    const obstacles = [...half, ...half.map(mirror), ...centre];
+const MAPS = {
+    crossroads: {
+        name: 'Crossroads', about: 'Two central blocks and three lanes. The original map.',
+        half: [[16, 27, 18, 33], [22, 10, 26, 14], [22, 46, 26, 50], [30, 24, 33, 36], [38, 6, 41, 16], [38, 44, 41, 54]],
+        centre: [[44, 12, 56, 21], [44, 39, 56, 48]],
+    },
+    plains: {
+        name: 'Plains', about: 'Little cover, long lines of sight: numbers and spacing decide.',
+        half: [[17, 28, 19, 32], [29, 14, 32, 17], [29, 43, 32, 46], [41, 27, 43, 33]],
+        centre: [[48, 12, 52, 15], [48, 45, 52, 48]],
+    },
+    corridors: {
+        name: 'Corridors', about: 'Three long lanes with few gaps between them: whoever changes lane surprises.',
+        half: [[17, 27, 19, 33], [23, 19, 35, 21], [23, 39, 35, 41], [40, 19, 47, 21], [40, 39, 47, 41], [28, 7, 31, 11], [28, 49, 31, 53], [34, 28, 37, 32]],
+    },
+    courtyard: {
+        name: 'Courtyard', about: 'The supply lies in a walled court with four gates.',
+        half: [[16, 27, 18, 33], [24, 8, 28, 12], [24, 48, 28, 52], [28, 22, 30, 27], [28, 33, 30, 38], [38, 16, 40, 26], [38, 34, 40, 44], [40, 16, 46, 18], [40, 42, 46, 44]],
+    },
+    ruins: {
+        name: 'Ruins', about: 'Many small blocks: cover everywhere, no clean line of fire.',
+        half: [[17, 28, 19, 32], [18, 15, 21, 18], [18, 42, 21, 45], [27, 23, 30, 26], [27, 34, 30, 37], [27, 5, 30, 8], [27, 52, 30, 55], [35, 12, 38, 16], [35, 44, 38, 48], [38, 28, 40, 32],
+            [44, 19, 47, 22], [44, 38, 47, 41], [44, 4, 47, 8], [44, 52, 47, 56]],
+    },
+    bastion: {
+        name: 'Bastion', about: 'Strong walls around each base; the way in is narrow.',
+        half: [[16, 19, 18, 26], [16, 34, 18, 41], [25, 28, 27, 32], [30, 9, 32, 22], [30, 38, 32, 51], [40, 24, 42, 36]],
+        centre: [[46, 9, 54, 12], [46, 48, 54, 51]],
+    },
+};
+export const MAP_IDS = Object.keys(MAPS);
+export const DEFAULT_MAP = 'crossroads';
+export const mapName = (id) => MAPS[id].name;
+export const mapAbout = (id) => MAPS[id].about;
+/** The map a menu choice, a file or a command line names; anything unknown is the default map. */
+export const parseMap = (v) => (MAP_IDS.includes(v) ? v : DEFAULT_MAP);
+/** The map 'random' stands for: a function of the seed, so the same seed is the same match. */
+export const randomMap = (seed) => MAP_IDS[(Math.imul((seed >>> 0) ^ 0x9e3779b9, 0x85ebca6b) >>> 8) % MAP_IDS.length];
+export function makeArena(id = DEFAULT_MAP) {
+    const spec = MAPS[id];
+    const rect = ([x0, y0, x1, y1]) => ({ x0, y0, x1, y1 });
+    const half = spec.half.map(rect);
+    const obstacles = [...half, ...half.map(mirror), ...(spec.centre ?? []).map(rect)];
     return {
+        id,
         width: ARENA.width,
         height: ARENA.height,
         obstacles,

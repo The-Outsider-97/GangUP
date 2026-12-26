@@ -26,6 +26,11 @@ class ObservabilityAgent(Agent):
         self.latency = deque(maxlen=500)
         self.agent_ms: dict = {}
         self.recent = deque(maxlen=50)
+        self.sides: dict = {0: self._side(), 1: self._side()}  # per team: with SLAI on both sides each keeps its own figures
+
+    @staticmethod
+    def _side() -> dict:
+        return {"decisions": 0, "fallback": 0, "deadlineMisses": 0, "waitMs": deque(maxlen=500), "latency": deque(maxlen=500)}
 
     def run(self, ctx: Context) -> None:  # recorded explicitly by the orchestrator
         self.record(ctx, 0.0)
@@ -35,6 +40,12 @@ class ObservabilityAgent(Agent):
         with self.lock:
             self.decisions += 1
             self.latency.append(total_ms)
+            side = self.sides[obs["team"]]
+            side["decisions"] += 1
+            side["fallback"] += bool(ctx.flags.get("fallback"))
+            side["deadlineMisses"] += ctx.time_left() < 0
+            side["latency"].append(total_ms)
+            side["waitMs"].append(ctx.flags.get("waited_ms", 0.0))
             for k, v in ctx.timings.items():
                 s = self.agent_ms.setdefault(k, {"n": 0, "mean": 0.0, "max": 0.0})
                 s["n"] += 1
@@ -67,7 +78,12 @@ class ObservabilityAgent(Agent):
         with self.lock:
             lat = sorted(self.latency)
             p = lambda q: lat[min(len(lat) - 1, int(q * len(lat)))] if lat else 0.0  # noqa: E731
+            q = lambda rows, k: round(sorted(rows)[min(len(rows) - 1, int(k * len(rows)))], 2) if rows else 0.0  # noqa: E731
+            sides = {("green", "red")[t]: {"decisions": v["decisions"], "fallback": v["fallback"], "deadlineMisses": v["deadlineMisses"],
+                                           "latencyMs": {"p50": q(v["latency"], 0.5), "p95": q(v["latency"], 0.95)}, "queueMs": {"p50": q(v["waitMs"], 0.5), "p95": q(v["waitMs"], 0.95)}}
+                     for t, v in self.sides.items()}
             return {
+                "sides": sides,
                 "uptimeSec": round(time.time() - self.started, 1),
                 "decisions": self.decisions,
                 "errors": self.errors,

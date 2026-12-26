@@ -30,6 +30,7 @@ export class AIDirector {
     constructor(team, cfg) {
         this.team = team;
         this.cfg = cfg;
+        this.nextDecision = Math.round((cfg.stagger ?? 0) * DIFFICULTY[cfg.difficulty].interval);
     }
     attach(m) {
         m.commandListeners.push((env, res) => {

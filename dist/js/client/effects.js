@@ -35,6 +35,8 @@ function unit(dx, dy) {
 }
 export class ImpactTracker {
     now;
+    /** The 3D view rocks its models and its camera on the same occasions; so what a viewer may notice is decided once, where these are called. */
+    onJolt = null;
     kicks = new Map();
     frame = 0;
     constructor(now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now())) {
@@ -48,20 +50,24 @@ export class ImpactTracker {
                 if (!this.live(id))
                     this.kicks.delete(id);
     }
+    clear() { this.kicks.clear(); }
     /** `from` is the direction the damage travels (attacker → victim, world coordinates). strength 0..1. */
     hit(victimId, fromX, fromY, strength = 1) {
         const d = unit(fromX, fromY);
         this.set(victimId, { ms: IMPACT.victimMs, dx: d.x, dy: d.y, push: IMPACT.victimPush * strength, jitter: IMPACT.jitter * strength, flash: strength });
+        this.onJolt?.({ kind: 'hit', id: victimId, dx: d.x, dy: d.y, strength });
     }
     /** The shooter's recoil: pushed back against its aim (aim = the direction it fired in). */
     recoil(actorId, aimX, aimY) {
         const d = unit(aimX, aimY);
         this.set(actorId, { ms: IMPACT.shooterMs, dx: -d.x, dy: -d.y, push: IMPACT.shooterRecoil, jitter: IMPACT.jitter * 0.4, flash: 0 }, true);
+        this.onJolt?.({ kind: 'recoil', id: actorId, dx: -d.x, dy: -d.y, strength: 1 });
     }
     /** A sword swing: the attacker lunges along the swing. */
     lunge(actorId, aimX, aimY) {
         const d = unit(aimX, aimY);
         this.set(actorId, { ms: IMPACT.shooterMs, dx: d.x, dy: d.y, push: IMPACT.swordLunge, jitter: IMPACT.jitter * 0.5, flash: 0 }, true);
+        this.onJolt?.({ kind: 'lunge', id: actorId, dx: d.x, dy: d.y, strength: 1 });
     }
     set(id, k, weak = false) {
         const old = this.kicks.get(id);
@@ -113,6 +119,7 @@ export class ScreenShake {
         this.now = now;
     }
     beginFrame() { this.frame++; }
+    clear() { this.t0 = this.hurtAt = -1e9; this.mag = this.hurt = 0; this.f0 = -99; }
     /** The player's Main was hurt: tremor proportional to the damage (0..1). */
     hurtMain(strength) {
         const s = Math.max(0, Math.min(1, strength));
